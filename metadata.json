@@ -1,0 +1,6 @@
+{
+  "name": "Ayurveez Connect",
+  "description": "Ayurvedic care, from home. Mobile-first Ayurvedic teleconsultation platform with verified doctors, booking links, consultation workspace, and digital prescriptions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

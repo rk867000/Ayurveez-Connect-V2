@@ -1,0 +1,79 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "DM Sans", "Noto Sans Devanagari", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-devanagari: "Noto Sans Devanagari", "DM Sans", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-forest-950: #09261E;
+  --color-forest-900: #0D3B2E;
+  --color-forest-800: #134E3C;
+  --color-forest-700: #1B6650;
+  --color-forest-100: #E3EFEA;
+  --color-forest-50: #F1F7F4;
+
+  --color-cream-50: #FDFBF6;
+  --color-cream-100: #FAF6EE;
+  --color-cream-200: #F2EBD9;
+  --color-cream-300: #E4D9BE;
+
+  --color-gold-600: #9E7420;
+  --color-gold-500: #C49A3B;
+  --color-gold-400: #D8B45F;
+  --color-gold-100: #F6ECD1;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-cream-100);
+    color: #102a22;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: var(--color-cream-100);
+    color: #102a22;
+    overflow-x: hidden;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-devanagari {
+    font-family: var(--font-devanagari);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(13, 59, 46, 0.25) transparent;
+}
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: rgba(13, 59, 46, 0.25);
+  border-radius: 9999px;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0.4in;
+  }
+  body {
+    background: #ffffff !important;
+    color: #102a22 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

@@ -1,0 +1,1171 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable Hardened Helpers
+    // -------------------------------------------------------------------------
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 2 && slug.size() <= 80 && slug.matches('^[a-z0-9-]+$');
+    }
+    function isValidDate(d) {
+      return d is string && d.size() == 10 && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email.lower() == 'ayurveez@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+    function isNotBlocked(uid) {
+      return !exists(/databases/$(database)/documents/users/$(uid)) ||
+        get(/databases/$(database)/documents/users/$(uid)).data.get('blocked', false) != true;
+    }
+    function isApprovedDoctor(uid) {
+      return isSignedIn() &&
+        isNotBlocked(uid) &&
+        exists(/databases/$(database)/documents/doctors/$(uid)) &&
+        get(/databases/$(database)/documents/doctors/$(uid)).data.approvalStatus == 'approved' &&
+        get(/databases/$(database)/documents/doctors/$(uid)).data.get('blocked', false) != true;
+    }
+    function isValidEmailKey(email) {
+      return email is string && email.size() >= 3 && email.size() <= 200;
+    }
+    function isDoctorTeamMemberWithPerm(doctorId, perm) {
+      return isVerified() &&
+        isValidId(doctorId) &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/doctors/$(doctorId)/team_access/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/doctors/$(doctorId)/team_access/$(request.auth.token.email.lower())).data.get('active', false) == true &&
+        perm in get(/databases/$(database)/documents/doctors/$(doctorId)/team_access/$(request.auth.token.email.lower())).data.get('permissions', []);
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (called on BOTH create & update)
+    // -------------------------------------------------------------------------
+    function isValidUser(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'role', 'mobile', 'age', 'gender', 'preferredLanguage', 'blocked', 'blockedReason', 'welcomeEmailSent', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.role in ['patient', 'doctor', 'admin'] &&
+        isOptString(data, 'photoURL', 600) &&
+        isOptString(data, 'mobile', 25) &&
+        (!('age' in data) || (data.age is number && data.age >= 0 && data.age <= 120)) &&
+        (!('gender' in data) || data.gender in ['', 'Female', 'Male', 'Other']) &&
+        (!('preferredLanguage' in data) || (data.preferredLanguage is string && data.preferredLanguage.size() <= 60)) &&
+        (!('blocked' in data) || data.blocked is bool) &&
+        isOptString(data, 'blockedReason', 400) &&
+        (!('welcomeEmailSent' in data) || data.welcomeEmailSent is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidModeScheduleMap(m) {
+      return m is map &&
+        m.keys().hasOnly(['availableDays', 'timeSlots', 'clinicName']) &&
+        (!('availableDays' in m) || (m.availableDays is list && m.availableDays.size() <= 7 && (m.availableDays.size() == 0 || m.availableDays[0] is string))) &&
+        (!('timeSlots' in m) || (m.timeSlots is list && m.timeSlots.size() <= 24 && (m.timeSlots.size() == 0 || m.timeSlots[0] is string))) &&
+        isOptString(m, 'clinicName', 160);
+    }
+
+    function isValidScheduleByMode(sbm) {
+      return sbm is map &&
+        sbm.keys().hasOnly(['online', 'clinic', 'panchkarma']) &&
+        (!('online' in sbm) || isValidModeScheduleMap(sbm.online)) &&
+        (!('clinic' in sbm) || isValidModeScheduleMap(sbm.clinic)) &&
+        (!('panchkarma' in sbm) || isValidModeScheduleMap(sbm.panchkarma));
+    }
+
+    function isValidClinicMap(c) {
+      return c is map &&
+        c.keys().hasOnly(['name', 'address', 'timings', 'phone']) &&
+        isOptString(c, 'name', 160) &&
+        isOptString(c, 'address', 300) &&
+        isOptString(c, 'timings', 120) &&
+        isOptString(c, 'phone', 40);
+    }
+
+    function isValidDoctorPublic(data, doctorId) {
+      return data.keys().hasAll(['doctorId', 'slug', 'name', 'degree', 'experienceYears', 'registrationNumber', 'stateCouncil', 'clinics', 'availableDays', 'timeSlots', 'approvalStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'doctorId', 'slug', 'name', 'photoURL', 'degree', 'experienceYears', 'registrationNumber', 'stateCouncil',
+          'specialization', 'bio', 'consultationFee', 'videoConsultationFee', 'phoneConsultationFee', 'clinics',
+          'runsPanchkarmaClinic', 'panchkarmaClinicSameAsMain', 'panchkarmaClinic',
+          'availableDays', 'timeSlots', 'scheduleByMode', 'preferredLanguage', 'languages',
+          'approvalStatus', 'rejectionReason', 'blocked', 'blockedReason', 'createdAt', 'updatedAt'
+        ]) &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        isValidSlug(data.slug) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        isOptString(data, 'photoURL', 200000) &&
+        data.degree is string && data.degree.size() >= 2 && data.degree.size() <= 120 &&
+        data.experienceYears is number && data.experienceYears >= 0 && data.experienceYears <= 80 &&
+        data.registrationNumber is string && data.registrationNumber.size() >= 2 && data.registrationNumber.size() <= 80 &&
+        data.stateCouncil is string && data.stateCouncil.size() >= 2 && data.stateCouncil.size() <= 120 &&
+        isOptString(data, 'specialization', 160) &&
+        isOptString(data, 'bio', 1000) &&
+        (!('consultationFee' in data) || (data.consultationFee is number && data.consultationFee >= 0 && data.consultationFee <= 50000)) &&
+        (!('videoConsultationFee' in data) || (data.videoConsultationFee is number && data.videoConsultationFee >= 0 && data.videoConsultationFee <= 50000)) &&
+        (!('phoneConsultationFee' in data) || (data.phoneConsultationFee is number && data.phoneConsultationFee >= 0 && data.phoneConsultationFee <= 50000)) &&
+        data.clinics is list && data.clinics.size() >= 1 && data.clinics.size() <= 10 &&
+        data.clinics[0] is map &&
+        (!('runsPanchkarmaClinic' in data) || data.runsPanchkarmaClinic is bool) &&
+        (!('panchkarmaClinicSameAsMain' in data) || data.panchkarmaClinicSameAsMain is bool) &&
+        (!('panchkarmaClinic' in data) || isValidClinicMap(data.panchkarmaClinic)) &&
+        data.availableDays is list && data.availableDays.size() <= 7 &&
+        (data.availableDays.size() == 0 || data.availableDays[0] is string) &&
+        data.timeSlots is list && data.timeSlots.size() <= 24 &&
+        (data.timeSlots.size() == 0 || data.timeSlots[0] is string) &&
+        (!('scheduleByMode' in data) || isValidScheduleByMode(data.scheduleByMode)) &&
+        isOptString(data, 'preferredLanguage', 60) &&
+        (!('languages' in data) || (data.languages is list && data.languages.size() <= 6 && (data.languages.size() == 0 || data.languages[0] is string))) &&
+        data.approvalStatus in ['pending', 'approved', 'rejected', 'locked'] &&
+        isOptString(data, 'rejectionReason', 400) &&
+        (!('blocked' in data) || data.blocked is bool) &&
+        isOptString(data, 'blockedReason', 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDoctorOwnerUpdate(inData, exData) {
+      let changed = inData.diff(exData).affectedKeys();
+      return changed.hasOnly([
+          'photoURL', 'specialization', 'bio',
+          'consultationFee', 'videoConsultationFee', 'phoneConsultationFee', 'clinics',
+          'runsPanchkarmaClinic', 'panchkarmaClinicSameAsMain', 'panchkarmaClinic',
+          'availableDays', 'timeSlots',
+          'scheduleByMode', 'preferredLanguage', 'languages', 'updatedAt'
+        ]) &&
+        (!changed.hasAny(['photoURL']) || isOptString(inData, 'photoURL', 200000)) &&
+        (!changed.hasAny(['specialization']) || isOptString(inData, 'specialization', 160)) &&
+        (!changed.hasAny(['bio']) || isOptString(inData, 'bio', 1000)) &&
+        (!changed.hasAny(['consultationFee']) || (!('consultationFee' in inData) || (inData.consultationFee is number && inData.consultationFee >= 0 && inData.consultationFee <= 50000))) &&
+        (!changed.hasAny(['videoConsultationFee']) || (!('videoConsultationFee' in inData) || (inData.videoConsultationFee is number && inData.videoConsultationFee >= 0 && inData.videoConsultationFee <= 50000))) &&
+        (!changed.hasAny(['phoneConsultationFee']) || (!('phoneConsultationFee' in inData) || (inData.phoneConsultationFee is number && inData.phoneConsultationFee >= 0 && inData.phoneConsultationFee <= 50000))) &&
+        (!changed.hasAny(['clinics']) || (inData.clinics is list && inData.clinics.size() >= 1 && inData.clinics.size() <= 10 && inData.clinics[0] is map)) &&
+        (!changed.hasAny(['runsPanchkarmaClinic']) || inData.runsPanchkarmaClinic is bool) &&
+        (!changed.hasAny(['panchkarmaClinicSameAsMain']) || inData.panchkarmaClinicSameAsMain is bool) &&
+        (!changed.hasAny(['panchkarmaClinic']) || isValidClinicMap(inData.panchkarmaClinic)) &&
+        (!changed.hasAny(['availableDays']) || (inData.availableDays is list && inData.availableDays.size() <= 7 && (inData.availableDays.size() == 0 || inData.availableDays[0] is string))) &&
+        (!changed.hasAny(['timeSlots']) || (inData.timeSlots is list && inData.timeSlots.size() <= 24 && (inData.timeSlots.size() == 0 || inData.timeSlots[0] is string))) &&
+        (!changed.hasAny(['scheduleByMode']) || isValidScheduleByMode(inData.scheduleByMode)) &&
+        (!changed.hasAny(['preferredLanguage']) || isOptString(inData, 'preferredLanguage', 60)) &&
+        (!changed.hasAny(['languages']) || (inData.languages is list && inData.languages.size() <= 6 && (inData.languages.size() == 0 || inData.languages[0] is string)));
+    }
+
+    function isValidDoctorPrivate(data, doctorId) {
+      return data.keys().hasAll(['doctorId', 'email', 'mobile', 'homeAddress', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'doctorId', 'email', 'mobile', 'whatsappNumber', 'homeAddress', 'certificateName', 'certificateDataUrl',
+          'payoutMethod', 'bankAccountName', 'bankName', 'bankAccountNumber', 'bankIfscCode', 'upiId',
+          'payoutConsentGiven', 'payoutConsentAt', 'payoutDetailsLocked',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.mobile is string && data.mobile.size() >= 6 && data.mobile.size() <= 25 &&
+        isOptString(data, 'whatsappNumber', 25) &&
+        data.homeAddress is string && data.homeAddress.size() >= 3 && data.homeAddress.size() <= 400 &&
+        isOptString(data, 'certificateName', 200) &&
+        isOptString(data, 'certificateDataUrl', 650000) &&
+        (!('payoutMethod' in data) || data.payoutMethod in ['bank', 'upi']) &&
+        isOptString(data, 'bankAccountName', 120) &&
+        isOptString(data, 'bankName', 120) &&
+        isOptString(data, 'bankAccountNumber', 40) &&
+        isOptString(data, 'bankIfscCode', 20) &&
+        isOptString(data, 'upiId', 100) &&
+        (!('payoutConsentGiven' in data) || data.payoutConsentGiven is bool) &&
+        (!('payoutConsentAt' in data) || data.payoutConsentAt is timestamp) &&
+        (!('payoutDetailsLocked' in data) || data.payoutDetailsLocked is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data, doctorId, itemId) {
+      return data.keys().hasAll(['itemId', 'doctorId', 'name', 'category', 'unit', 'quantity', 'reorderLevel', 'purchasePrice', 'sellingPrice', 'gstPct', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'itemId', 'doctorId', 'name', 'sku', 'category', 'unit',
+          'quantity', 'reorderLevel', 'purchasePrice', 'sellingPrice', 'gstPct',
+          'expiryDate', 'batchNumber', 'supplier', 'rackLocation', 'tags', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.itemId is string && data.itemId == itemId &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        isOptString(data, 'sku', 60) &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30 &&
+        data.quantity is number && data.quantity >= 0 && data.quantity <= 1000000 &&
+        data.reorderLevel is number && data.reorderLevel >= 0 && data.reorderLevel <= 100000 &&
+        data.purchasePrice is number && data.purchasePrice >= 0 && data.purchasePrice <= 1000000 &&
+        data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= 1000000 &&
+        data.gstPct is number && data.gstPct >= 0 && data.gstPct <= 28 &&
+        (!('expiryDate' in data) || data.expiryDate == '' || isValidDate(data.expiryDate)) &&
+        isOptString(data, 'batchNumber', 60) &&
+        isOptString(data, 'supplier', 120) &&
+        isOptString(data, 'rackLocation', 60) &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 6 && (data.tags.size() == 0 || data.tags[0] is string))) &&
+        isOptString(data, 'notes', 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryMovement(data, doctorId, movementId) {
+      return data.keys().hasAll(['movementId', 'doctorId', 'itemId', 'itemName', 'type', 'quantity', 'previousQty', 'newQty', 'unitCost', 'totalValue', 'date', 'createdAt']) &&
+        data.keys().hasOnly([
+          'movementId', 'doctorId', 'itemId', 'itemName', 'type',
+          'quantity', 'previousQty', 'newQty', 'unitCost', 'totalValue',
+          'reason', 'slipId', 'slipNumber', 'date', 'createdAt'
+        ]) &&
+        data.movementId is string && data.movementId == movementId &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        isValidId(data.itemId) &&
+        data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 140 &&
+        data.type in ['stock_in', 'stock_out'] &&
+        data.quantity is number && data.quantity > 0 && data.quantity <= 1000000 &&
+        data.previousQty is number && data.previousQty >= 0 && data.previousQty <= 1000000 &&
+        data.newQty is number && data.newQty >= 0 && data.newQty <= 1000000 &&
+        data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 1000000 &&
+        data.totalValue is number && data.totalValue >= 0 && data.totalValue <= 100000000 &&
+        isOptString(data, 'reason', 200) &&
+        isOptString(data, 'slipId', 128) &&
+        isOptString(data, 'slipNumber', 60) &&
+        isValidDate(data.date) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidInventorySlip(data, doctorId, slipId) {
+      return data.keys().hasAll(['slipId', 'slipNumber', 'doctorId', 'doctorName', 'date', 'paymentMode', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'grandTotal', 'createdAt']) &&
+        data.keys().hasOnly([
+          'slipId', 'slipNumber', 'doctorId', 'doctorName', 'doctorDegree', 'doctorRegNumber',
+          'clinicName', 'clinicAddress', 'clinicPhone',
+          'patientName', 'patientPhone', 'date', 'paymentMode',
+          'items', 'subtotal', 'discountAmount', 'taxAmount', 'grandTotal', 'notes', 'createdAt'
+        ]) &&
+        data.slipId is string && data.slipId == slipId &&
+        data.slipNumber is string && data.slipNumber.size() >= 1 && data.slipNumber.size() <= 60 &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        data.doctorName is string && data.doctorName.size() >= 1 && data.doctorName.size() <= 120 &&
+        isOptString(data, 'doctorDegree', 120) &&
+        isOptString(data, 'doctorRegNumber', 80) &&
+        isOptString(data, 'clinicName', 160) &&
+        isOptString(data, 'clinicAddress', 300) &&
+        isOptString(data, 'clinicPhone', 40) &&
+        isOptString(data, 'patientName', 120) &&
+        isOptString(data, 'patientPhone', 25) &&
+        isValidDate(data.date) &&
+        data.paymentMode in ['cash', 'upi', 'card', 'credit'] &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 30 &&
+        data.items[0] is map &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 100000000 &&
+        data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
+        data.grandTotal is number && data.grandTotal >= 0 && data.grandTotal <= 100000000 &&
+        isOptString(data, 'notes', 400) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTeamPermissions(perms) {
+      return perms is list &&
+        perms.size() <= 3 &&
+        perms.hasOnly(['inventory', 'patients_rx', 'queue']);
+    }
+
+    function isValidTeamMember(data, doctorId, memberId) {
+      return data.keys().hasAll(['memberId', 'doctorId', 'name', 'role', 'phone', 'whatsappNumber', 'salaryInr', 'paymentDay', 'joiningDate', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'memberId', 'doctorId', 'name', 'role', 'email', 'phone', 'whatsappNumber',
+          'whatsappSameAsPhone', 'age', 'gender', 'address', 'joiningDate', 'paymentDay',
+          'salaryInr', 'payoutMethod', 'bankAccountName', 'bankName', 'bankAccountNumber',
+          'bankIfscCode', 'upiId', 'permissions', 'notes', 'active', 'createdAt', 'updatedAt'
+        ]) &&
+        data.memberId is string && data.memberId == memberId &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 80 &&
+        isOptString(data, 'email', 200) &&
+        data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 25 &&
+        data.whatsappNumber is string && data.whatsappNumber.size() >= 6 && data.whatsappNumber.size() <= 25 &&
+        (!('whatsappSameAsPhone' in data) || data.whatsappSameAsPhone is bool) &&
+        (!('age' in data) || (data.age is number && data.age >= 0 && data.age <= 100)) &&
+        (!('gender' in data) || data.gender in ['', 'Female', 'Male', 'Other']) &&
+        isOptString(data, 'address', 400) &&
+        isValidDate(data.joiningDate) &&
+        data.paymentDay is number && data.paymentDay >= 1 && data.paymentDay <= 28 &&
+        data.salaryInr is number && data.salaryInr >= 0 && data.salaryInr <= 10000000 &&
+        (!('payoutMethod' in data) || data.payoutMethod in ['bank', 'upi', 'cash']) &&
+        isOptString(data, 'bankAccountName', 120) &&
+        isOptString(data, 'bankName', 120) &&
+        isOptString(data, 'bankAccountNumber', 40) &&
+        isOptString(data, 'bankIfscCode', 20) &&
+        isOptString(data, 'upiId', 100) &&
+        (!('permissions' in data) || isValidTeamPermissions(data.permissions)) &&
+        isOptString(data, 'notes', 400) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamAccess(data, doctorId, memberEmail) {
+      return data.keys().hasAll(['doctorId', 'memberId', 'name', 'email', 'role', 'permissions', 'active', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'doctorId', 'memberId', 'name', 'email', 'role', 'permissions',
+          'active', 'doctorWhatsApp', 'updatedAt'
+        ]) &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        isValidId(data.memberId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.lower() == memberEmail &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 80 &&
+        isValidTeamPermissions(data.permissions) &&
+        data.active is bool &&
+        isOptString(data, 'doctorWhatsApp', 25) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamPayment(data, doctorId, paymentId) {
+      return data.keys().hasAll(['paymentId', 'doctorId', 'memberId', 'memberName', 'monthKey', 'amountInr', 'paymentDate', 'paymentMode', 'createdAt']) &&
+        data.keys().hasOnly([
+          'paymentId', 'doctorId', 'memberId', 'memberName', 'monthKey',
+          'amountInr', 'paymentDate', 'paymentMode', 'reference', 'notes', 'createdAt'
+        ]) &&
+        data.paymentId is string && data.paymentId == paymentId &&
+        data.doctorId is string && data.doctorId == doctorId &&
+        isValidId(data.memberId) &&
+        data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 120 &&
+        data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        data.amountInr is number && data.amountInr > 0 && data.amountInr <= 10000000 &&
+        isValidDate(data.paymentDate) &&
+        data.paymentMode in ['cash', 'upi', 'bank'] &&
+        isOptString(data, 'reference', 120) &&
+        isOptString(data, 'notes', 400) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSlugDoc(data, slug) {
+      return data.keys().hasAll(['slug', 'doctorId', 'createdAt']) &&
+        data.keys().hasOnly(['slug', 'doctorId', 'createdAt']) &&
+        isValidSlug(slug) &&
+        data.slug == slug &&
+        isValidId(data.doctorId) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSlotLock(data) {
+      return data.keys().hasAll(['doctorId', 'date', 'slot', 'active', 'createdAt']) &&
+        data.keys().hasOnly(['doctorId', 'date', 'slot', 'active', 'createdAt']) &&
+        isValidId(data.doctorId) &&
+        isValidDate(data.date) &&
+        data.slot is string && data.slot.size() >= 1 && data.slot.size() <= 30 &&
+        data.active is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPlatformSettings(data) {
+      return data.keys().hasAll(['platformFeePct', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'platformFeePct', 'upiId', 'accountName', 'bankName', 'accountNumber', 'ifscCode',
+          'businessName', 'businessSlug', 'websiteUrl', 'supportEmail', 'gatewayBaseUrl',
+          'verificationMode', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.platformFeePct is number && data.platformFeePct >= 0 && data.platformFeePct <= 50 &&
+        isOptString(data, 'upiId', 100) &&
+        isOptString(data, 'accountName', 120) &&
+        isOptString(data, 'bankName', 120) &&
+        isOptString(data, 'accountNumber', 40) &&
+        isOptString(data, 'ifscCode', 20) &&
+        isOptString(data, 'businessName', 120) &&
+        (!('businessSlug' in data) || data.businessSlug == 'ayurveez-connect') &&
+        isOptString(data, 'websiteUrl', 240) &&
+        isOptString(data, 'supportEmail', 200) &&
+        isOptString(data, 'gatewayBaseUrl', 240) &&
+        (!('verificationMode' in data) || data.verificationMode == 'manual_bank') &&
+        isOptString(data, 'updatedBy', 200) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogProduct(data, productId) {
+      return data.keys().hasAll(['productId', 'businessSlug', 'title', 'category', 'priceInr', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['productId', 'businessSlug', 'title', 'description', 'category', 'priceInr', 'active', 'createdAt', 'updatedAt']) &&
+        data.productId is string && data.productId == productId &&
+        productId.size() >= 2 && productId.size() <= 80 && productId.matches('^[a-zA-Z0-9_-]+$') &&
+        data.businessSlug == 'ayurveez-connect' &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 140 &&
+        isOptString(data, 'description', 600) &&
+        data.category in ['workshop', 'consultation', 'package', 'other'] &&
+        data.priceInr is number && data.priceInr >= 1 && data.priceInr <= 500000 &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAmountLock(data) {
+      return data.keys().hasAll(['roundedRupees', 'paise', 'amountPaise', 'bookingId', 'expiresAt', 'createdAt']) &&
+        data.keys().hasOnly(['roundedRupees', 'paise', 'amountPaise', 'discountPaise', 'discountAmount', 'bookingId', 'expiresAt', 'createdAt']) &&
+        data.roundedRupees is number && data.roundedRupees >= 0 && data.roundedRupees <= 100000 &&
+        data.paise is number && data.paise >= 0 && data.paise <= 99 &&
+        data.amountPaise is number && data.amountPaise >= 1 && data.amountPaise <= 10000099 &&
+        (!('discountPaise' in data) || (data.discountPaise is number && data.discountPaise >= 1 && data.discountPaise <= 99)) &&
+        (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 1)) &&
+        isValidId(data.bookingId) &&
+        data.expiresAt is timestamp &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAppointment(data, appointmentId) {
+      return data.keys().hasAll(['appointmentId', 'lockId', 'doctorId', 'doctorName', 'doctorSlug', 'patientId', 'patientName', 'patientAge', 'patientGender', 'symptoms', 'consentGiven', 'date', 'slot', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'appointmentId', 'bookingId', 'lockId', 'amountLockId', 'doctorId', 'doctorName', 'doctorSlug',
+          'clinicName', 'clinicAddress', 'clinicPhone', 'consultationMode', 'onlineCallType',
+          'patientId', 'patientName', 'patientEmail', 'patientMobile', 'whatsappNumber', 'messageConsent',
+          'patientAge', 'patientHeightCm', 'patientWeightKg', 'patientBmi', 'patientGender',
+          'visitType', 'symptomDuration',
+          'symptoms', 'medicalHistory', 'consentGiven', 'date', 'slot', 'status', 'consultationLink',
+          'paymentStatus', 'consultationFee', 'platformFeePct', 'platformFee', 'roundUpDiff',
+          'discountPaise', 'discountAmount',
+          'uniquePaise', 'matchingAmount', 'totalPayable', 'amountPaise',
+          'paymentSubmittedAt', 'paymentVerifiedAt', 'paymentRejectedAt', 'paymentRejectionReason',
+          'verificationEmailStatus', 'verificationEmailError', 'rejectionEmailStatus', 'rejectionEmailError',
+          'payoutStatus', 'payoutAmount', 'payoutReference', 'payoutDate',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.appointmentId == appointmentId &&
+        (!('bookingId' in data) || isValidId(data.bookingId)) &&
+        isValidId(data.lockId) &&
+        (!('amountLockId' in data) || (data.amountLockId is string && data.amountLockId.size() <= 64)) &&
+        isValidId(data.doctorId) &&
+        data.doctorName is string && data.doctorName.size() >= 1 && data.doctorName.size() <= 120 &&
+        isValidSlug(data.doctorSlug) &&
+        isOptString(data, 'clinicName', 160) &&
+        isOptString(data, 'clinicAddress', 300) &&
+        isOptString(data, 'clinicPhone', 40) &&
+        (!('consultationMode' in data) || data.consultationMode in ['online', 'clinic', 'panchkarma']) &&
+        (!('onlineCallType' in data) || data.onlineCallType in ['video', 'phone']) &&
+        isValidId(data.patientId) &&
+        data.patientName is string && data.patientName.size() >= 1 && data.patientName.size() <= 120 &&
+        isOptString(data, 'patientEmail', 200) &&
+        isOptString(data, 'patientMobile', 25) &&
+        (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 15)) &&
+        (!('messageConsent' in data) || data.messageConsent is bool) &&
+        data.patientAge is number && data.patientAge >= 0 && data.patientAge <= 120 &&
+        (!('patientHeightCm' in data) || (data.patientHeightCm is number && data.patientHeightCm >= 0 && data.patientHeightCm <= 300)) &&
+        (!('patientWeightKg' in data) || (data.patientWeightKg is number && data.patientWeightKg >= 0 && data.patientWeightKg <= 400)) &&
+        (!('patientBmi' in data) || (data.patientBmi is number && data.patientBmi >= 0 && data.patientBmi <= 150)) &&
+        data.patientGender in ['Female', 'Male', 'Other'] &&
+        (!('visitType' in data) || data.visitType in ['new', 'follow_up']) &&
+        isOptString(data, 'symptomDuration', 120) &&
+        data.symptoms is string && data.symptoms.size() >= 2 && data.symptoms.size() <= 1000 &&
+        isOptString(data, 'medicalHistory', 1000) &&
+        data.consentGiven == true &&
+        isValidDate(data.date) &&
+        data.slot is string && data.slot.size() >= 1 && data.slot.size() <= 30 &&
+        data.status in ['payment_pending', 'confirmed', 'booked', 'waiting', 'in_consultation', 'done', 'cancelled'] &&
+        isOptString(data, 'consultationLink', 400) &&
+        (!('paymentStatus' in data) || data.paymentStatus in ['pending', 'verified', 'rejected']) &&
+        (!('consultationFee' in data) || (data.consultationFee is number && data.consultationFee >= 0 && data.consultationFee <= 50000)) &&
+        (!('platformFeePct' in data) || (data.platformFeePct is number && data.platformFeePct >= 0 && data.platformFeePct <= 50)) &&
+        (!('platformFee' in data) || (data.platformFee is number && data.platformFee >= 0 && data.platformFee <= 25000)) &&
+        (!('roundUpDiff' in data) || (data.roundUpDiff is number && data.roundUpDiff >= 0 && data.roundUpDiff <= 1)) &&
+        (!('discountPaise' in data) || (data.discountPaise is number && data.discountPaise >= 1 && data.discountPaise <= 99)) &&
+        (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 1)) &&
+        (!('uniquePaise' in data) || (data.uniquePaise is number && data.uniquePaise >= 1 && data.uniquePaise <= 99)) &&
+        (!('matchingAmount' in data) || (data.matchingAmount is number && data.matchingAmount >= 0 && data.matchingAmount <= 2)) &&
+        (!('totalPayable' in data) || (data.totalPayable is number && data.totalPayable >= 0 && data.totalPayable <= 100000)) &&
+        (!('amountPaise' in data) || (data.amountPaise is number && data.amountPaise >= 0 && data.amountPaise <= 10000099)) &&
+        (!('paymentSubmittedAt' in data) || data.paymentSubmittedAt is timestamp) &&
+        (!('paymentVerifiedAt' in data) || data.paymentVerifiedAt is timestamp) &&
+        (!('paymentRejectedAt' in data) || data.paymentRejectedAt is timestamp) &&
+        isOptString(data, 'paymentRejectionReason', 400) &&
+        (!('verificationEmailStatus' in data) || data.verificationEmailStatus in ['not_sent', 'sent', 'failed']) &&
+        isOptString(data, 'verificationEmailError', 400) &&
+        (!('rejectionEmailStatus' in data) || data.rejectionEmailStatus in ['not_sent', 'sent', 'failed']) &&
+        isOptString(data, 'rejectionEmailError', 400) &&
+        (!('payoutStatus' in data) || data.payoutStatus in ['unpaid', 'paid']) &&
+        (!('payoutAmount' in data) || (data.payoutAmount is number && data.payoutAmount >= 0 && data.payoutAmount <= 50000)) &&
+        isOptString(data, 'payoutReference', 120) &&
+        isOptString(data, 'payoutDate', 20) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPrescription(data, prescriptionId) {
+      return data.keys().hasAll(['prescriptionId', 'appointmentId', 'doctorId', 'doctorName', 'doctorDegree', 'doctorRegNumber', 'patientId', 'patientName', 'patientAge', 'patientGender', 'date', 'diagnosis', 'medicines', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['prescriptionId', 'appointmentId', 'doctorId', 'doctorName', 'doctorDegree', 'doctorRegNumber', 'doctorStateCouncil', 'clinicName', 'clinicAddress', 'clinicPhone', 'patientId', 'patientName', 'patientAge', 'patientGender', 'date', 'notes', 'diagnosis', 'medicines', 'dietAdvice', 'lifestyleAdvice', 'aiDraftUsed', 'prakriti', 'agni', 'kostha', 'selectedAcharya', 'medicosData', 'followUpDays', 'followUpDuration', 'status', 'createdAt', 'updatedAt']) &&
+        data.prescriptionId == prescriptionId &&
+        isValidId(data.appointmentId) &&
+        isValidId(data.doctorId) &&
+        data.doctorName is string && data.doctorName.size() >= 1 && data.doctorName.size() <= 120 &&
+        data.doctorDegree is string && data.doctorDegree.size() >= 1 && data.doctorDegree.size() <= 120 &&
+        data.doctorRegNumber is string && data.doctorRegNumber.size() >= 1 && data.doctorRegNumber.size() <= 80 &&
+        isOptString(data, 'doctorStateCouncil', 120) &&
+        isOptString(data, 'clinicName', 160) &&
+        isOptString(data, 'clinicAddress', 300) &&
+        isOptString(data, 'clinicPhone', 40) &&
+        isValidId(data.patientId) &&
+        data.patientName is string && data.patientName.size() >= 1 && data.patientName.size() <= 120 &&
+        data.patientAge is number && data.patientAge >= 0 && data.patientAge <= 120 &&
+        data.patientGender in ['Female', 'Male', 'Other'] &&
+        isValidDate(data.date) &&
+        isOptString(data, 'notes', 2500) &&
+        data.diagnosis is string && data.diagnosis.size() >= 1 && data.diagnosis.size() <= 400 &&
+        data.medicines is list && data.medicines.size() <= 20 &&
+        (data.medicines.size() == 0 || data.medicines[0] is map) &&
+        isOptString(data, 'dietAdvice', 1500) &&
+        isOptString(data, 'lifestyleAdvice', 1500) &&
+        (!('aiDraftUsed' in data) || data.aiDraftUsed is bool) &&
+        isOptString(data, 'prakriti', 120) &&
+        isOptString(data, 'agni', 80) &&
+        isOptString(data, 'kostha', 80) &&
+        isOptString(data, 'selectedAcharya', 60) &&
+        isOptString(data, 'medicosData', 120000) &&
+        (!('followUpDays' in data) || (data.followUpDays is number && data.followUpDays >= 0 && data.followUpDays <= 365)) &&
+        isOptString(data, 'followUpDuration', 60) &&
+        data.status in ['draft', 'approved'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /admins/{uid}
+    // -------------------------------------------------------------------------
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /settings/{settingId} (Admin-only platform fee configuration)
+    // -------------------------------------------------------------------------
+    match /settings/{settingId} {
+      allow get: if settingId == 'platform';
+      allow list: if false;
+
+      allow create, update: if isAdmin() &&
+        settingId == 'platform' &&
+        isValidPlatformSettings(incoming()) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /catalog_products/{productId} (Ayurveez Connect catalog)
+    // Strictly scoped to businessSlug == 'ayurveez-connect'; admin-only writes.
+    // -------------------------------------------------------------------------
+    match /catalog_products/{productId} {
+      allow get: if isValidId(productId) && (
+        existing().active == true || isAdmin()
+      );
+      allow list: if (resource.data.businessSlug == 'ayurveez-connect' && resource.data.active == true) ||
+        isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(productId) &&
+        isValidCatalogProduct(incoming(), productId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(productId) &&
+        isValidCatalogProduct(incoming(), productId) &&
+        incoming().productId == existing().productId &&
+        incoming().businessSlug == existing().businessSlug &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'category', 'priceInr', 'active', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{uid} (PII isolated; no self-assigned admin)
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(uid) &&
+        isOwner(uid) &&
+        isValidUser(incoming(), uid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().role in ['patient', 'doctor'] ||
+          (incoming().role == 'admin' && request.auth.token.email.lower() == 'ayurveez@gmail.com')
+        ) &&
+        (!('blocked' in incoming()) || incoming().blocked == false);
+
+      allow update: if isVerified() &&
+        isValidId(uid) &&
+        isValidUser(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(uid) &&
+            isNotBlocked(uid) &&
+            incoming().role == existing().role &&
+            incoming().get('blocked', false) == existing().get('blocked', false) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'mobile', 'age', 'gender', 'preferredLanguage', 'welcomeEmailSent', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /doctors/{doctorId} (Public ONLY when approved)
+    // -------------------------------------------------------------------------
+    match /doctors/{doctorId} {
+      allow get: if isValidId(doctorId) && (
+        (existing().approvalStatus == 'approved' && existing().get('blocked', false) != true) ||
+        isOwner(doctorId) ||
+        isAdmin()
+      );
+      allow list: if resource.data.approvalStatus == 'approved' ||
+        (isSignedIn() && resource.data.doctorId == request.auth.uid) ||
+        isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(doctorId) &&
+        isOwner(doctorId) &&
+        isNotBlocked(doctorId) &&
+        isValidDoctorPublic(incoming(), doctorId) &&
+        incoming().approvalStatus == 'pending' &&
+        (!('blocked' in incoming()) || incoming().blocked == false) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(doctorId) &&
+        incoming().get('doctorId', doctorId) == existing().get('doctorId', doctorId) &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            isValidDoctorPublic(incoming(), doctorId) &&
+            incoming().createdAt == existing().createdAt
+          ) ||
+          (
+            isOwner(doctorId) &&
+            isNotBlocked(doctorId) &&
+            incoming().get('approvalStatus', '') == existing().get('approvalStatus', '') &&
+            incoming().get('blocked', false) == existing().get('blocked', false) &&
+            // Once saved, doctor name and registration number are locked (admin-only edits)
+            incoming().get('name', '') == existing().get('name', '') &&
+            incoming().get('registrationNumber', '') == existing().get('registrationNumber', '') &&
+            isValidDoctorOwnerUpdate(incoming(), existing())
+          )
+        );
+
+      allow delete: if isAdmin();
+
+      // -----------------------------------------------------------------------
+      // Doctor Inventory Subcollections (Strictly scoped to doctor owner/admin)
+      // -----------------------------------------------------------------------
+      match /inventory_items/{itemId} {
+        allow get: if isSignedIn() && isValidId(doctorId) && isValidId(itemId) && (
+          isOwner(doctorId) ||
+          isAdmin() ||
+          isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+        );
+        allow list: if isSignedIn() && (
+          (request.auth.uid == doctorId && resource.data.doctorId == request.auth.uid) ||
+          isAdmin() ||
+          (resource.data.doctorId == doctorId && isDoctorTeamMemberWithPerm(doctorId, 'inventory'))
+        );
+
+        allow create: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(itemId) &&
+          isValidInventoryItem(incoming(), doctorId, itemId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)) ||
+            isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+          );
+
+        allow update: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(itemId) &&
+          isValidInventoryItem(incoming(), doctorId, itemId) &&
+          incoming().itemId == existing().itemId &&
+          incoming().doctorId == existing().doctorId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (
+              ((isOwner(doctorId) && isApprovedDoctor(request.auth.uid)) || isDoctorTeamMemberWithPerm(doctorId, 'inventory')) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'sku', 'category', 'unit', 'quantity', 'reorderLevel',
+                'purchasePrice', 'sellingPrice', 'gstPct', 'expiryDate',
+                'batchNumber', 'supplier', 'rackLocation', 'tags', 'notes', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(itemId) &&
+          (
+            isAdmin() ||
+            (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)) ||
+            isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+          );
+      }
+
+      match /inventory_movements/{movementId} {
+        allow get: if isSignedIn() && isValidId(doctorId) && isValidId(movementId) && (
+          isOwner(doctorId) ||
+          isAdmin() ||
+          isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+        );
+        allow list: if isSignedIn() && (
+          (request.auth.uid == doctorId && resource.data.doctorId == request.auth.uid) ||
+          isAdmin() ||
+          (resource.data.doctorId == doctorId && isDoctorTeamMemberWithPerm(doctorId, 'inventory'))
+        );
+
+        allow create: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(movementId) &&
+          isValidInventoryMovement(incoming(), doctorId, movementId) &&
+          incoming().createdAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)) ||
+            isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+          );
+
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+
+      match /inventory_slips/{slipId} {
+        allow get: if isSignedIn() && isValidId(doctorId) && isValidId(slipId) && (
+          isOwner(doctorId) ||
+          isAdmin() ||
+          isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+        );
+        allow list: if isSignedIn() && (
+          (request.auth.uid == doctorId && resource.data.doctorId == request.auth.uid) ||
+          isAdmin() ||
+          (resource.data.doctorId == doctorId && isDoctorTeamMemberWithPerm(doctorId, 'inventory'))
+        );
+
+        allow create: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(slipId) &&
+          isValidInventorySlip(incoming(), doctorId, slipId) &&
+          incoming().createdAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)) ||
+            isDoctorTeamMemberWithPerm(doctorId, 'inventory')
+          );
+
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+
+      // -----------------------------------------------------------------------
+      // Doctor Team Management Subcollections (Strictly doctor owner/admin only)
+      // -----------------------------------------------------------------------
+      match /team_members/{memberId} {
+        allow get: if isSignedIn() && isValidId(doctorId) && isValidId(memberId) && (isOwner(doctorId) || isAdmin());
+        allow list: if isSignedIn() && (
+          (request.auth.uid == doctorId && resource.data.doctorId == request.auth.uid) ||
+          isAdmin()
+        );
+
+        allow create: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(memberId) &&
+          isValidTeamMember(incoming(), doctorId, memberId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isAdmin() || (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)));
+
+        allow update: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(memberId) &&
+          isValidTeamMember(incoming(), doctorId, memberId) &&
+          incoming().memberId == existing().memberId &&
+          incoming().doctorId == existing().doctorId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (
+              isOwner(doctorId) &&
+              isApprovedDoctor(request.auth.uid) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'role', 'email', 'phone', 'whatsappNumber', 'whatsappSameAsPhone',
+                'age', 'gender', 'address', 'joiningDate', 'paymentDay', 'salaryInr',
+                'payoutMethod', 'bankAccountName', 'bankName', 'bankAccountNumber',
+                'bankIfscCode', 'upiId', 'permissions', 'notes', 'active', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(memberId) &&
+          (isAdmin() || (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)));
+      }
+
+      // Email-keyed staff portal access lookup (no private bank/certificate data)
+      match /team_access/{memberEmail} {
+        allow get: if isSignedIn() && isValidId(doctorId) && isValidEmailKey(memberEmail) && (
+          isOwner(doctorId) ||
+          isAdmin() ||
+          (isVerified() && request.auth.token.email is string && request.auth.token.email.lower() == memberEmail)
+        );
+        allow list: if isSignedIn() && (
+          (request.auth.uid == doctorId && resource.data.doctorId == request.auth.uid) ||
+          isAdmin()
+        );
+
+        allow create, update: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidEmailKey(memberEmail) &&
+          isValidTeamAccess(incoming(), doctorId, memberEmail) &&
+          incoming().updatedAt == request.time &&
+          (isAdmin() || (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)));
+
+        allow delete: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidEmailKey(memberEmail) &&
+          (isAdmin() || (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)));
+      }
+
+      match /team_payments/{paymentId} {
+        allow get: if isSignedIn() && isValidId(doctorId) && isValidId(paymentId) && (isOwner(doctorId) || isAdmin());
+        allow list: if isSignedIn() && (
+          (request.auth.uid == doctorId && resource.data.doctorId == request.auth.uid) ||
+          isAdmin()
+        );
+
+        allow create: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(paymentId) &&
+          isValidTeamPayment(incoming(), doctorId, paymentId) &&
+          incoming().createdAt == request.time &&
+          (isAdmin() || (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)));
+
+        allow update: if false;
+        allow delete: if isVerified() &&
+          isValidId(doctorId) &&
+          isValidId(paymentId) &&
+          (isAdmin() || (isOwner(doctorId) && isApprovedDoctor(request.auth.uid)));
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /doctor_private/{doctorId} (Certificates, Payout & PII: Doctor & Admin ONLY)
+    // Once payoutConsentGiven is saved as true, payout details, consent, and mobile are locked.
+    // -------------------------------------------------------------------------
+    match /doctor_private/{doctorId} {
+      allow get: if isSignedIn() && isValidId(doctorId) && (isOwner(doctorId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(doctorId) &&
+        isOwner(doctorId) &&
+        isNotBlocked(doctorId) &&
+        isValidDoctorPrivate(incoming(), doctorId) &&
+        (!('payoutConsentGiven' in incoming()) || incoming().payoutConsentGiven == false) &&
+        (!('payoutDetailsLocked' in incoming()) || incoming().payoutDetailsLocked == false) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(doctorId) &&
+        isValidDoctorPrivate(incoming(), doctorId) &&
+        incoming().doctorId == existing().doctorId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(doctorId) &&
+            isNotBlocked(doctorId) &&
+            (
+              // Payout details not yet consented/locked: allow saving payout details + ticking consent once
+              // Phone number and home address remain locked once saved (admin-only edits)
+              (
+                existing().get('payoutConsentGiven', false) != true &&
+                incoming().mobile == existing().mobile &&
+                incoming().homeAddress == existing().homeAddress &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'email', 'whatsappNumber', 'certificateName', 'certificateDataUrl',
+                  'payoutMethod', 'bankAccountName', 'bankName', 'bankAccountNumber', 'bankIfscCode', 'upiId',
+                  'payoutConsentGiven', 'payoutConsentAt', 'payoutDetailsLocked', 'updatedAt'
+                ]) &&
+                (
+                  incoming().get('payoutConsentGiven', false) == false ||
+                  (
+                    incoming().payoutDetailsLocked == true &&
+                    incoming().payoutConsentAt == request.time
+                  )
+                )
+              ) ||
+              // Once consent is ticked and saved: block editing/unticking consent, payout fields, mobile, and homeAddress
+              (
+                existing().get('payoutConsentGiven', false) == true &&
+                incoming().payoutConsentGiven == true &&
+                incoming().payoutDetailsLocked == true &&
+                incoming().mobile == existing().mobile &&
+                incoming().homeAddress == existing().homeAddress &&
+                incoming().get('payoutMethod', '') == existing().get('payoutMethod', '') &&
+                incoming().get('bankAccountName', '') == existing().get('bankAccountName', '') &&
+                incoming().get('bankName', '') == existing().get('bankName', '') &&
+                incoming().get('bankAccountNumber', '') == existing().get('bankAccountNumber', '') &&
+                incoming().get('bankIfscCode', '') == existing().get('bankIfscCode', '') &&
+                incoming().get('upiId', '') == existing().get('upiId', '') &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'email', 'whatsappNumber', 'certificateName', 'certificateDataUrl', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /slugs/{slug} (Unique doctor booking link mapping)
+    // -------------------------------------------------------------------------
+    match /slugs/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidSlug(slug) &&
+        isValidSlugDoc(incoming(), slug) &&
+        incoming().doctorId == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /slot_locks/{lockId} (PII-free atomic double-booking lock)
+    // -------------------------------------------------------------------------
+    match /slot_locks/{lockId} {
+      allow get: if isValidId(lockId);
+      allow list: if resource.data.active == true;
+
+      allow create: if isVerified() &&
+        isNotBlocked(request.auth.uid) &&
+        isValidId(lockId) &&
+        isValidSlotLock(incoming()) &&
+        incoming().active == true &&
+        incoming().createdAt == request.time &&
+        get(/databases/$(database)/documents/doctors/$(incoming().doctorId)).data.approvalStatus == 'approved' &&
+        get(/databases/$(database)/documents/doctors/$(incoming().doctorId)).data.get('blocked', false) != true;
+
+      allow update, delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /amount_locks/{lockId} (PII-free 48-hour unique-paise lock)
+    // -------------------------------------------------------------------------
+    match /amount_locks/{lockId} {
+      allow get: if isSignedIn() && isValidId(lockId);
+      allow list: if isSignedIn();
+
+      allow create: if isVerified() &&
+        isNotBlocked(request.auth.uid) &&
+        isValidId(lockId) &&
+        isValidAmountLock(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().expiresAt > request.time &&
+        incoming().expiresAt <= request.time + duration.value(50, 'h');
+
+      allow update: if isAdmin() || (
+        isVerified() &&
+        isNotBlocked(request.auth.uid) &&
+        isValidId(lockId) &&
+        existing().expiresAt <= request.time + duration.value(5, 'm') &&
+        isValidAmountLock(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().expiresAt > request.time &&
+        incoming().expiresAt <= request.time + duration.value(50, 'h')
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /appointments/{appointmentId}
+    // Unapproved doctors CANNOT see patients. Double booking strictly rejected.
+    // Doctors are strictly VIEW-ONLY on payments and CANNOT verify/reject.
+    // -------------------------------------------------------------------------
+    match /appointments/{appointmentId} {
+      allow get: if isSignedIn() && isValidId(appointmentId) && (
+        existing().patientId == request.auth.uid ||
+        (existing().doctorId == request.auth.uid && isApprovedDoctor(request.auth.uid)) ||
+        isDoctorTeamMemberWithPerm(existing().doctorId, 'queue') ||
+        isDoctorTeamMemberWithPerm(existing().doctorId, 'patients_rx') ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.patientId == request.auth.uid ||
+        (resource.data.doctorId == request.auth.uid && isApprovedDoctor(request.auth.uid)) ||
+        isDoctorTeamMemberWithPerm(resource.data.doctorId, 'queue') ||
+        isDoctorTeamMemberWithPerm(resource.data.doctorId, 'patients_rx') ||
+        isAdmin()
+      );
+
+      allow create: if isVerified() &&
+        isNotBlocked(request.auth.uid) &&
+        isValidId(appointmentId) &&
+        isValidAppointment(incoming(), appointmentId) &&
+        incoming().patientId == request.auth.uid &&
+        incoming().status == 'payment_pending' &&
+        incoming().paymentStatus == 'pending' &&
+        incoming().payoutStatus == 'unpaid' &&
+        incoming().messageConsent == true &&
+        incoming().patientEmail is string && incoming().patientEmail.size() >= 3 &&
+        incoming().whatsappNumber is string && incoming().whatsappNumber.matches('^[0-9]{10}$') &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/slot_locks/$(incoming().lockId)) &&
+        get(/databases/$(database)/documents/doctors/$(incoming().doctorId)).data.approvalStatus == 'approved' &&
+        get(/databases/$(database)/documents/doctors/$(incoming().doctorId)).data.get('blocked', false) != true;
+
+      allow update: if isVerified() &&
+        isValidId(appointmentId) &&
+        isValidAppointment(incoming(), appointmentId) &&
+        incoming().appointmentId == existing().appointmentId &&
+        incoming().lockId == existing().lockId &&
+        incoming().doctorId == existing().doctorId &&
+        incoming().patientId == existing().patientId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().doctorId == request.auth.uid &&
+            isApprovedDoctor(request.auth.uid) &&
+            existing().get('paymentStatus', 'verified') == 'verified' &&
+            existing().status in ['confirmed', 'booked', 'waiting', 'in_consultation'] &&
+            incoming().status in ['confirmed', 'booked', 'waiting', 'in_consultation', 'done'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'consultationLink', 'updatedAt'])
+          ) ||
+          (
+            existing().patientId == request.auth.uid &&
+            isNotBlocked(request.auth.uid) &&
+            existing().status in ['payment_pending', 'confirmed', 'booked', 'waiting'] &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /prescriptions/{prescriptionId}
+    // Drafts visible ONLY to assigned approved doctor & admin.
+    // Approved prescriptions readable by patient, doctor & admin, locked against tampering.
+    // Prescription creation strictly blocked unless the booking is confirmed/verified.
+    // -------------------------------------------------------------------------
+    match /prescriptions/{prescriptionId} {
+      allow get: if isSignedIn() && isValidId(prescriptionId) && (
+        (existing().doctorId == request.auth.uid && isApprovedDoctor(request.auth.uid)) ||
+        (existing().patientId == request.auth.uid && existing().status == 'approved') ||
+        isDoctorTeamMemberWithPerm(existing().doctorId, 'patients_rx') ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        (resource.data.doctorId == request.auth.uid && isApprovedDoctor(request.auth.uid)) ||
+        (resource.data.patientId == request.auth.uid && resource.data.status == 'approved') ||
+        isDoctorTeamMemberWithPerm(resource.data.doctorId, 'patients_rx') ||
+        isAdmin()
+      );
+
+      allow create: if isVerified() &&
+        isValidId(prescriptionId) &&
+        isValidPrescription(incoming(), prescriptionId) &&
+        incoming().doctorId == request.auth.uid &&
+        isApprovedDoctor(request.auth.uid) &&
+        exists(/databases/$(database)/documents/appointments/$(incoming().appointmentId)) &&
+        get(/databases/$(database)/documents/appointments/$(incoming().appointmentId)).data.doctorId == request.auth.uid &&
+        get(/databases/$(database)/documents/appointments/$(incoming().appointmentId)).data.patientId == incoming().patientId &&
+        get(/databases/$(database)/documents/appointments/$(incoming().appointmentId)).data.get('paymentStatus', 'verified') == 'verified' &&
+        get(/databases/$(database)/documents/appointments/$(incoming().appointmentId)).data.status in ['confirmed', 'booked', 'waiting', 'in_consultation', 'done'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(prescriptionId) &&
+        isValidPrescription(incoming(), prescriptionId) &&
+        incoming().prescriptionId == existing().prescriptionId &&
+        incoming().appointmentId == existing().appointmentId &&
+        incoming().doctorId == existing().doctorId &&
+        incoming().patientId == existing().patientId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().status == 'draft' &&
+            existing().doctorId == request.auth.uid &&
+            isApprovedDoctor(request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'notes', 'diagnosis', 'medicines', 'dietAdvice', 'lifestyleAdvice',
+              'aiDraftUsed', 'prakriti', 'agni', 'kostha', 'selectedAcharya', 'medicosData',
+              'followUpDays', 'followUpDuration',
+              'status', 'clinicName', 'clinicAddress', 'clinicPhone', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().status == 'approved' &&
+            existing().doctorId == request.auth.uid &&
+            isApprovedDoctor(request.auth.uid) &&
+            incoming().status == 'approved' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'followUpDays', 'followUpDuration', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+  }
+}
