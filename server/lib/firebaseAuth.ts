@@ -94,6 +94,12 @@ export function parseFirestoreString(field: unknown): string {
   return typeof f.stringValue === 'string' ? f.stringValue : '';
 }
 
+export function parseFirestoreBool(field: unknown): boolean | null {
+  if (!field || typeof field !== 'object') return null;
+  const f = field as { booleanValue?: boolean };
+  return typeof f.booleanValue === 'boolean' ? f.booleanValue : null;
+}
+
 export async function fetchPublicFirestoreDoc(
   collectionPath: string
 ): Promise<Record<string, unknown> | null> {
@@ -109,4 +115,32 @@ export async function fetchPublicFirestoreDoc(
   }
   const json = (await res.json()) as { fields?: Record<string, unknown> };
   return json.fields || null;
+}
+
+export async function listPublicFirestoreCollection(
+  collectionName: 'catalog_products' | 'doctors',
+  pageSize = 100
+): Promise<Array<{ id: string; fields: Record<string, unknown> }>> {
+  const cfg = getFirebaseConfig();
+  if (!cfg.projectId || !cfg.firestoreDatabaseId) return [];
+  const safeSize = Math.max(1, Math.min(200, Math.floor(pageSize)));
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    cfg.projectId
+  )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(
+    collectionName
+  )}?pageSize=${safeSize}`;
+  try {
+    const res = await fetch(url, { method: 'GET' });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      documents?: Array<{ name?: string; fields?: Record<string, unknown> }>;
+    };
+    const docs = Array.isArray(json.documents) ? json.documents : [];
+    return docs.map((d) => ({
+      id: (d.name || '').split('/').pop() || '',
+      fields: d.fields || {},
+    }));
+  } catch {
+    return [];
+  }
 }

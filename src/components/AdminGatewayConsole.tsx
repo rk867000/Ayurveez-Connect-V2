@@ -21,7 +21,9 @@ import {
   RefreshCw,
   Save,
   Search,
+  Settings,
   ShieldCheck,
+  ShoppingBag,
   Stethoscope,
   Trash2,
   Users,
@@ -49,6 +51,8 @@ import {
   listAllUsersForAdmin,
   listGatewayEventsForAdmin,
   pushGatewaySyncEvent,
+  syncGatewayNow,
+  type GatewayEventItem,
   type GatewayEventsResponse,
 } from '../lib/firestoreService';
 import {
@@ -69,9 +73,11 @@ import {
   type Prescription,
   type UserProfile,
 } from '../lib/types';
+import { AdminCatalogSyncPanel } from './AdminCatalogSyncPanel';
+import { AdminOrdersPanel } from './AdminOrdersPanel';
 import { PrescriptionPrintModal } from './PrescriptionPrintModal';
 
-export type GatewayTab = 'overview' | 'payments' | 'businesses' | 'catalog';
+export type GatewayTab = 'overview' | 'orders' | 'payments' | 'settings' | 'catalog';
 type PaymentStatusTab = 'all' | 'pending' | 'verified' | 'rejected';
 type MetricSectionId = 'payments' | 'doctors' | 'patients' | 'catalog';
 
@@ -312,6 +318,8 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
     ifscCode: AYURVEEZ_PAYMENT_DETAILS.ifscCode as string,
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [editingSettings, setEditingSettings] = useState(false);
+  const [settingsBackup, setSettingsBackup] = useState<typeof settingsForm | null>(null);
 
   const toggleSection = (id: MetricSectionId) => {
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -320,18 +328,26 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
   const handleTestTwoWaySync = async () => {
     setSyncBusy('ping');
     setSyncFeedback(null);
-    const result = await pushGatewaySyncEvent('sync.ping', {
-      businessSlug: AYURVEEZ_PAY_CONFIG.businessSlug,
-      source: 'ayurveez-connect',
-      sentAt: new Date().toISOString(),
-    });
-    setSyncFeedback({
-      ok: result.synced,
-      message: result.synced
-        ? `Connected! Gateway acknowledged ping (Delivery ID: ${result.deliveryId || 'ok'}).`
-        : result.message,
-    });
+    const result = await syncGatewayNow();
+    if (result.ok) {
+      setSyncFeedback({
+        ok: true,
+        message: `Connected & synced! Ping succeeded and ${result.count ?? 0} product(s) pulled from AYURVEEZ PAY.`,
+      });
+    } else {
+      setSyncFeedback({
+        ok: false,
+        message: result.error || 'Could not reach AYURVEEZ PAY sync endpoint.',
+      });
+    }
     setSyncBusy(null);
+  };
+
+  const handleOrderUpdated = (updated: GatewayEventItem) => {
+    setGatewayFeed((prev) => ({
+      ...prev,
+      events: prev.events.map((ev) => (ev.bookingId === updated.bookingId ? updated : ev)),
+    }));
   };
 
   const handlePushFullSnapshot = async () => {
@@ -792,6 +808,8 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
         upiId: settingsForm.upiId,
       });
       flashNotice('Ayurveez Connect business & payment settings saved.');
+      setEditingSettings(false);
+      setSettingsBackup(null);
     } catch {
       setError('Could not save Ayurveez Connect settings.');
     } finally {
@@ -973,8 +991,54 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
   };
 
   return (
-    <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-5 sm:py-8 space-y-5">
-      {/* Compact Page Heading (no sub-navigation bar!) */}
+    <div className="max-w-7xl mx-auto px-3.5 sm:px-6 py-5 sm:py-8">
+      <div className="flex flex-col lg:flex-row gap-6 items-start">
+        {/* Desktop Admin Sidebar */}
+        <aside className="hidden lg:flex flex-col w-56 shrink-0 rounded-2xl bg-[#FDFBF6] border border-[#E4D9BE] p-3 space-y-1 sticky top-20">
+          <div className="px-3 py-2 text-[10px] font-bold uppercase tracking-[0.18em] text-[#9E7420]">
+            Admin Menu
+          </div>
+          {(
+            [
+              { id: 'overview', label: 'Dashboard', icon: <ShieldCheck className="w-4 h-4" /> },
+              { id: 'orders', label: 'Order Details', icon: <ShoppingBag className="w-4 h-4" /> },
+              { id: 'catalog', label: 'Catalog', icon: <Package className="w-4 h-4" /> },
+              { id: 'payments', label: 'Payment Gateway', icon: <CreditCard className="w-4 h-4" /> },
+              { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+            ] as const
+          ).map((nav) => {
+            const active = activeTab === nav.id;
+            return (
+              <button
+                key={nav.id}
+                type="button"
+                onClick={() => onChangeTab(nav.id)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left cursor-pointer transition-colors ${
+                  active
+                    ? 'bg-[#0D3B2E] text-[#FAF6EE]'
+                    : 'text-[#102A22] hover:bg-[#E3EFEA]'
+                }`}
+              >
+                <span className={active ? 'text-[#D8B45F]' : 'text-[#0D3B2E]'}>{nav.icon}</span>
+                <span>{nav.label}</span>
+              </button>
+            );
+          })}
+          <div className="pt-2 mt-2 border-t border-[#E4D9BE]">
+            <a
+              href={`${(settingsForm.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl).replace(/\/+$/, '')}/?business=${AYURVEEZ_PAY_CONFIG.businessSlug}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-[#0D3B2E] hover:bg-[#E3EFEA] transition-colors"
+            >
+              <ExternalLink className="w-4 h-4 text-[#9E7420]" />
+              <span>Open AYURVEEZ PAY</span>
+            </a>
+          </div>
+        </aside>
+
+        <div className="flex-1 min-w-0 w-full space-y-5">
+      {/* Compact Page Heading */}
       <div className="flex items-start justify-between gap-3 border-b border-[#E4D9BE] pb-4">
         <div className="min-w-0 space-y-0.5">
           <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#9E7420] truncate">
@@ -983,11 +1047,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
           <h1 className="font-display text-2xl sm:text-4xl font-semibold text-[#0D3B2E] leading-tight">
             {activeTab === 'overview'
               ? 'Dashboard'
-              : activeTab === 'payments'
-                ? 'Payment Gateway'
-                : activeTab === 'businesses'
-                  ? 'Businesses'
-                  : 'Catalog & Services'}
+              : activeTab === 'orders'
+                ? 'Order Details'
+                : activeTab === 'payments'
+                  ? 'Payment Gateway'
+                  : activeTab === 'settings'
+                    ? 'Settings'
+                    : 'Catalog & Services'}
           </h1>
         </div>
 
@@ -1012,6 +1078,16 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
         <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-800">
           {error}
         </div>
+      )}
+
+      {/* VIEW: ORDER DETAILS */}
+      {activeTab === 'orders' && (
+        <AdminOrdersPanel
+          gatewayEvents={gatewayFeed.events}
+          appointments={appointments}
+          gatewayBaseUrl={settingsForm.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl}
+          onOrderUpdated={handleOrderUpdated}
+        />
       )}
 
       {/* ================================================================= */}
@@ -1920,7 +1996,7 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#134E3C] hover:bg-[#1B6650] text-[#FAF6EE] border border-[#D8B45F]/40 text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-[#D8B45F] ${syncBusy === 'ping' ? 'animate-spin' : ''}`} />
-                  <span>{syncBusy === 'ping' ? 'Testing...' : 'Test Link'}</span>
+                  <span>{syncBusy === 'ping' ? 'Syncing...' : 'Sync Now'}</span>
                 </button>
                 <button
                   type="button"
@@ -1929,7 +2005,7 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#134E3C] hover:bg-[#1B6650] text-[#FAF6EE] border border-[#FAF6EE]/20 text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   <Save className="w-3.5 h-3.5 text-[#8FE3B8]" />
-                  <span>{syncBusy === 'snapshot' ? 'Syncing...' : 'Sync All Now'}</span>
+                  <span>{syncBusy === 'snapshot' ? 'Pushing...' : 'Push Snapshot'}</span>
                 </button>
                 <button
                   type="button"
@@ -1968,14 +2044,16 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
                     <p className="font-bold text-[#D8B45F] uppercase tracking-wider text-[10px]">
-                      1. On Ayurveez Connect (this Vercel project)
+                      1. On Ayurveez Connect (server env vars only)
                     </p>
                     <p className="font-mono text-[11px] text-[#FAF6EE] leading-relaxed">
-                      YOUPI_WEBHOOK_SECRET=&lt;shared-secret-A&gt;
+                      YOUPI_WEBHOOK_SECRET=&lt;shared-secret&gt;
                       <br />
-                      AYURVEEZ_PG_SYNC_WEBHOOK_URL=https://ayurveez-pg.vercel.app/api/sync
+                      YOUPI_GATEWAY_URL=https://ayurveez-pg.vercel.app
                       <br />
-                      AYURVEEZ_PG_SYNC_SECRET=&lt;shared-secret-B&gt;
+                      YOUPI_SYNC_URL=https://ayurveez-pg.vercel.app/api/youpi/sync
+                      <br />
+                      YOUPI_WEBHOOK_URL=https://ayurveez-connect.vercel.app/api/youpi/webhook
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
@@ -1987,10 +2065,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                       <span className="font-mono text-[#FAF6EE] break-all">
                         {gatewayFeed.publicWebhookUrl || 'https://ayurveez-connect.vercel.app/api/youpi/webhook'}
                       </span>{' '}
-                      signed with <span className="font-mono text-[#FAF6EE]">X-Gateway-Signature-V2</span>{' '}
-                      using <span className="font-mono text-[#FAF6EE]">shared-secret-A</span>, and verify
-                      incoming sync calls on its sync endpoint using{' '}
-                      <span className="font-mono text-[#FAF6EE]">shared-secret-B</span>.
+                      and merchant catalog export URL to{' '}
+                      <span className="font-mono text-[#FAF6EE] break-all">
+                        https://ayurveez-connect.vercel.app/api/youpi/catalog
+                      </span>
+                      . Sign webhooks with <span className="font-mono text-[#FAF6EE]">X-Gateway-Signature</span> or{' '}
+                      <span className="font-mono text-[#FAF6EE]">X-Ayurveez-Signature</span> using the same{' '}
+                      <span className="font-mono text-[#FAF6EE]">YOUPI_WEBHOOK_SECRET</span>.
                     </p>
                   </div>
                 </div>
@@ -2001,8 +2082,9 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                       'envTemplate',
                       [
                         'YOUPI_WEBHOOK_SECRET=',
-                        'AYURVEEZ_PG_SYNC_WEBHOOK_URL=https://ayurveez-pg.vercel.app/api/sync',
-                        'AYURVEEZ_PG_SYNC_SECRET=',
+                        'YOUPI_GATEWAY_URL=https://ayurveez-pg.vercel.app',
+                        'YOUPI_SYNC_URL=https://ayurveez-pg.vercel.app/api/youpi/sync',
+                        'YOUPI_WEBHOOK_URL=https://ayurveez-connect.vercel.app/api/youpi/webhook',
                       ].join('\n')
                     )
                   }
@@ -2270,16 +2352,16 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
       )}
 
       {/* ================================================================= */}
-      {/* VIEW 2: BUSINESSES (Merchant Division + Details + Bank/UPI/Fee)   */}
+      {/* VIEW 2: SETTINGS (View Mode + Click Edit to Update Business Info) */}
       {/* ================================================================= */}
-      {activeTab === 'businesses' && (
+      {activeTab === 'settings' && (
         <div className="space-y-5">
-          {/* Merchant Division Summary Card */}
+          {/* Summary Card with Edit Button */}
           <section className="rounded-2xl bg-[#0D3B2E] text-[#FAF6EE] p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1 min-w-0">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#D8B45F]">
-                <ShieldCheck className="w-4 h-4 shrink-0" />
-                <span>Merchant Division</span>
+                <Settings className="w-4 h-4 shrink-0" />
+                <span>Business &amp; Payment Settings</span>
               </div>
               <h2 className="font-display text-2xl sm:text-3xl font-semibold truncate">
                 {settingsForm.businessName || AYURVEEZ_PAY_CONFIG.businessName}
@@ -2288,26 +2370,52 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                 Slug: {AYURVEEZ_PAY_CONFIG.businessSlug} · {settingsForm.websiteUrl}
               </p>
             </div>
-            <div className="flex flex-wrap sm:flex-col sm:items-end gap-1.5 text-xs shrink-0">
-              <span className="px-2.5 py-1 rounded-lg bg-[#1B6650] text-[#FAF6EE] font-semibold">
-                Manual Bank Verification
-              </span>
+            <div className="flex flex-wrap sm:flex-col sm:items-end gap-2 text-xs shrink-0">
+              {!editingSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsBackup({ ...settingsForm });
+                    setEditingSettings(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C49A3B] hover:bg-[#D8B45F] text-[#09261E] font-bold cursor-pointer transition-colors"
+                >
+                  <Edit3 className="w-4 h-4" />
+                  <span>Edit Business Info</span>
+                </button>
+              )}
               <span className="font-mono text-[#D8B45F]">
                 Platform fee: {settingsForm.platformFeePct}%
               </span>
             </div>
           </section>
 
-          {/* Merged Merchant Details + Bank, UPI & Platform Fee Settings Form */}
           <form onSubmit={handleSaveSettings} className="space-y-5">
             <div className="p-4 sm:p-6 rounded-2xl bg-[#FDFBF6] border border-[#E4D9BE] space-y-4">
-              <div className="border-b border-[#E4D9BE] pb-2.5">
-                <h2 className="font-display text-xl sm:text-2xl font-semibold text-[#0D3B2E]">
-                  Ayurveez Connect Merchant Details
-                </h2>
-                <p className="text-xs text-[#4A645B]">
-                  Merchant identity and website links used inside Ayurveez Connect.
-                </p>
+              <div className="flex items-center justify-between gap-3 border-b border-[#E4D9BE] pb-2.5">
+                <div>
+                  <h2 className="font-display text-xl sm:text-2xl font-semibold text-[#0D3B2E]">
+                    Business Details
+                  </h2>
+                  <p className="text-xs text-[#4A645B]">
+                    {editingSettings
+                      ? 'Update your business details below and click Save Settings.'
+                      : 'Click "Edit Business Info" above to make changes.'}
+                  </p>
+                </div>
+                {!editingSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsBackup({ ...settingsForm });
+                      setEditingSettings(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#0D3B2E]/30 text-[#0D3B2E] text-xs font-semibold cursor-pointer hover:bg-[#0D3B2E]/5 shrink-0"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>Edit</span>
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -2316,12 +2424,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={!editingSettings}
                     maxLength={120}
                     value={settingsForm.businessName}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, businessName: e.target.value }))
                     }
-                    className={inputCls}
+                    className={`${inputCls} ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2337,36 +2446,39 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <label className={labelCls}>Website URL</label>
                   <input
                     type="url"
+                    disabled={!editingSettings}
                     maxLength={240}
                     value={settingsForm.websiteUrl}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, websiteUrl: e.target.value }))
                     }
-                    className={inputCls}
+                    className={`${inputCls} ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
                   <label className={labelCls}>Support Email</label>
                   <input
                     type="email"
+                    disabled={!editingSettings}
                     maxLength={200}
                     value={settingsForm.supportEmail}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, supportEmail: e.target.value }))
                     }
-                    className={inputCls}
+                    className={`${inputCls} ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
                   <label className={labelCls}>Checkout Gateway Base URL</label>
                   <input
                     type="url"
+                    disabled={!editingSettings}
                     maxLength={240}
                     value={settingsForm.gatewayBaseUrl}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, gatewayBaseUrl: e.target.value }))
                     }
-                    className={`${inputCls} font-mono`}
+                    className={`${inputCls} font-mono ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2400,11 +2512,12 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                     max={50}
                     step="0.1"
                     required
+                    disabled={!editingSettings}
                     value={settingsForm.platformFeePct}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, platformFeePct: e.target.value }))
                     }
-                    className={`${inputCls} font-mono font-bold`}
+                    className={`${inputCls} font-mono font-bold ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2412,12 +2525,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={!editingSettings}
                     maxLength={100}
                     value={settingsForm.upiId}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, upiId: e.target.value }))
                     }
-                    className={`${inputCls} font-mono`}
+                    className={`${inputCls} font-mono ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2425,12 +2539,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={!editingSettings}
                     maxLength={120}
                     value={settingsForm.accountName}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, accountName: e.target.value }))
                     }
-                    className={inputCls}
+                    className={`${inputCls} ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2438,12 +2553,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={!editingSettings}
                     maxLength={120}
                     value={settingsForm.bankName}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, bankName: e.target.value }))
                     }
-                    className={inputCls}
+                    className={`${inputCls} ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2451,12 +2567,13 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={!editingSettings}
                     maxLength={40}
                     value={settingsForm.accountNumber}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, accountNumber: e.target.value }))
                     }
-                    className={`${inputCls} font-mono`}
+                    className={`${inputCls} font-mono ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
                 <div>
@@ -2464,6 +2581,7 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={!editingSettings}
                     maxLength={20}
                     value={settingsForm.ifscCode}
                     onChange={(e) =>
@@ -2472,21 +2590,35 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                         ifscCode: e.target.value.toUpperCase(),
                       }))
                     }
-                    className={`${inputCls} font-mono`}
+                    className={`${inputCls} font-mono ${!editingSettings ? 'bg-[#F2EBD9]/60 text-[#355248] cursor-default' : ''}`}
                   />
                 </div>
               </div>
 
-              <div className="flex justify-end pt-2">
-                <button
-                  type="submit"
-                  disabled={savingSettings}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#0D3B2E] hover:bg-[#134E3C] text-[#FAF6EE] text-sm font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  <Save className="w-4 h-4 text-[#D8B45F]" />
-                  <span>{savingSettings ? 'Saving...' : 'Save Business Settings'}</span>
-                </button>
-              </div>
+              {editingSettings && (
+                <div className="flex flex-col sm:flex-row justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (settingsBackup) setSettingsForm(settingsBackup);
+                      setSettingsBackup(null);
+                      setEditingSettings(false);
+                      setError(null);
+                    }}
+                    className="w-full sm:w-auto px-5 py-3 rounded-xl border border-[#E4D9BE] text-[#0D3B2E] text-sm font-semibold cursor-pointer hover:bg-[#F2EBD9]/60"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#0D3B2E] hover:bg-[#134E3C] text-[#FAF6EE] text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4 text-[#D8B45F]" />
+                    <span>{savingSettings ? 'Saving...' : 'Save Settings'}</span>
+                  </button>
+                </div>
+              )}
             </div>
           </form>
         </div>
@@ -2497,7 +2629,12 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
       {/* ================================================================= */}
       {activeTab === 'catalog' && (
         <div className="space-y-6">
-          {/* Catalog Products List */}
+          {/* Live Catalog Synced from AYURVEEZ PAY */}
+          <AdminCatalogSyncPanel
+            gatewayBaseUrl={settingsForm.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl}
+          />
+
+          {/* Catalog Products List (Ayurveez Connect Firestore) */}
           <section className="space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
@@ -3041,6 +3178,8 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
       {printRx && (
         <PrescriptionPrintModal prescription={printRx} onClose={() => setPrintRx(null)} />
       )}
+        </div>
+      </div>
     </div>
   );
 };

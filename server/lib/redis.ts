@@ -1,5 +1,45 @@
 import { Redis } from '@upstash/redis';
 
+export interface YoupiDeliveryAddress {
+  name?: string;
+  phone?: string;
+  addressLine?: string;
+  landmark?: string;
+  pincode?: string;
+  city?: string;
+  state?: string;
+}
+
+export interface YoupiCatalogCharge {
+  label: string;
+  amount?: number;
+  amountPaise?: number;
+  type?: string;
+}
+
+export interface YoupiSyncedCatalogItem {
+  id: string;
+  externalId?: string;
+  name: string;
+  description?: string;
+  category: string;
+  imageUrl?: string;
+  amount: number;
+  amountPaise: number;
+  baseAmountPaise?: number;
+  totalChargesPaise?: number;
+  charges?: YoupiCatalogCharge[];
+  stockQuantity?: number | null;
+  durationMonths?: number | null;
+  allowCod?: boolean;
+  allowEmi?: boolean;
+  emiInstallments?: number | null;
+  active: boolean;
+  outOfStock?: boolean;
+  availabilityStatus?: string;
+  updatedAtMs?: number;
+}
+
 export interface YoupiPaymentEvent {
   bookingId: string;
   ownerUid?: string;
@@ -7,8 +47,45 @@ export interface YoupiPaymentEvent {
   event?: string;
   deliveryId?: string;
   status: string;
-  utr?: string;
+  isPaid?: boolean;
+  paymentId?: string;
+  orderId?: string;
+  orderNumber?: string;
+  businessId?: string;
+  businessName?: string;
+  productId?: string;
+  productName?: string;
+  productCategory?: string;
+  amount?: number;
   amountPaise?: number;
+  originalAmountPaise?: number;
+  baseAmountPaise?: number;
+  totalChargesPaise?: number;
+  chargesSummary?: string;
+  currency?: string;
+  method?: string;
+  paymentMethod?: string;
+  utr?: string;
+  customerName?: string;
+  customerEmail?: string;
+  customerWhatsapp?: string;
+  rejectionReason?: string;
+  isEmi?: boolean;
+  emiInstallmentNumber?: number;
+  emiTotalInstallments?: number;
+  emiDurationMonths?: number;
+  emiAccessMonths?: number;
+  emiTotalAmountPaise?: number;
+  emiAccessUntil?: number | string;
+  expectedDelivery?: string;
+  fulfillmentStatus?: string;
+  courierName?: string;
+  trackingNumber?: string;
+  trackingUrl?: string;
+  shippingSummary?: string;
+  deliveryAddress?: YoupiDeliveryAddress;
+  completedAt?: string | number;
+  timestamp?: string | number;
   amountMismatch?: boolean;
   updatedAtMs: number;
 }
@@ -18,11 +95,19 @@ export interface AmountLockRecord {
   expiresAtMs: number;
 }
 
+export interface SyncedCatalogEnvelope {
+  items: YoupiSyncedCatalogItem[];
+  updatedAtMs: number;
+  source?: string;
+}
+
 const AMOUNT_LOCK_TTL_SEC = 48 * 60 * 60; // 48 hours
-const YOUPI_EVENT_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+const YOUPI_EVENT_TTL_SEC = 90 * 24 * 60 * 60; // 90 days
 const WEBHOOK_DELIVERY_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
+const STOCK_DECREMENT_TTL_SEC = 180 * 24 * 60 * 60; // 180 days
 const WELCOME_DEDUPE_TTL_SEC = 365 * 24 * 60 * 60; // 1 year
 const YOUPI_EVENT_INDEX_KEY = 'avz:youpi:events:index';
+const YOUPI_SYNCED_CATALOG_KEY = 'avz:youpi:catalog';
 
 let cachedClient: Redis | null = null;
 
@@ -31,7 +116,9 @@ let cachedClient: Redis | null = null;
 const devAmountLocks = new Map<string, AmountLockRecord>();
 const devYoupiEvents = new Map<string, YoupiPaymentEvent>();
 const devWebhookDeliveries = new Map<string, number>();
+const devStockDecrements = new Map<string, number>();
 const devWelcomeKeys = new Set<string>();
+let devSyncedCatalog: SyncedCatalogEnvelope | null = null;
 
 function isServerlessOrProduction(): boolean {
   return process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
@@ -278,4 +365,117 @@ export async function markWelcomeEmailSent(dedupeKey: string): Promise<void> {
     return;
   }
   devWelcomeKeys.add(key);
+}
+
+function stockDecrementKey(orderId: string): string {
+  return `avz:youpi:stockdec:${orderId}`;
+}
+
+export async function saveSyncedCatalog(
+  items: YoupiSyncedCatalogItem[],
+  source = 'webhook'
+): Promise<SyncedCatalogEnvelope> {
+  const redis = ensureStoreAvailable();
+  const envelope: SyncedCatalogEnvelope = {
+    items,
+    updatedAtMs: Date.now(),
+    source,
+  };
+  if (redis) {
+    await redis.set(YOUPI_SYNCED_CATALOG_KEY, envelope);
+    return envelope;
+  }
+  devSyncedCatalog = envelope;
+  return envelope;
+}
+
+export async function getSyncedCatalog(): Promise<SyncedCatalogEnvelope> {
+  const redis = ensureStoreAvailable();
+  if (redis) {
+    const val = await redis.get<SyncedCatalogEnvelope | string | null>(YOUPI_SYNCED_CATALOG_KEY);
+    if (!val) return { items: [], updatedAtMs: 0 };
+    if (typeof val === 'string') {
+      try {
+        const parsed = JSON.parse(val) as Partial<SyncedCatalogEnvelope>;
+        return {
+          items: Array.isArray(parsed.items) ? parsed.items : [],
+          updatedAtMs: Number(parsed.updatedAtMs) || 0,
+          source: parsed.source,
+        };
+      } catch {
+        return { items: [], updatedAtMs: 0 };
+      }
+    }
+    return {
+      items: Array.isArray(val.items) ? val.items : [],
+      updatedAtMs: Number(val.updatedAtMs) || 0,
+      source: val.source,
+    };
+  }
+  return devSyncedCatalog || { items: [], updatedAtMs: 0 };
+}
+
+/**
+ * Atomically claims a stock decrement lock for an orderId so stock is decremented
+ * strictly ONCE per order even if webhooks are retried.
+ */
+export async function claimStockDecrement(orderId: string): Promise<boolean> {
+  const cleanId = orderId.trim().slice(0, 128);
+  if (!cleanId) return false;
+  const redis = ensureStoreAvailable();
+  const key = stockDecrementKey(cleanId);
+  if (redis) {
+    const result = await redis.set(key, '1', {
+      nx: true,
+      ex: STOCK_DECREMENT_TTL_SEC,
+    });
+    return result === 'OK';
+  }
+  const nowMs = Date.now();
+  const exp = devStockDecrements.get(key);
+  if (exp && exp > nowMs) return false;
+  devStockDecrements.set(key, nowMs + STOCK_DECREMENT_TTL_SEC * 1000);
+  return true;
+}
+
+export async function decrementSyncedProductStock(
+  productIdOrExternalId: string,
+  orderId: string,
+  qty = 1
+): Promise<{ decremented: boolean; newStock?: number | null }> {
+  const cleanPid = productIdOrExternalId.trim();
+  const cleanOid = orderId.trim();
+  if (!cleanPid || !cleanOid) return { decremented: false };
+  const amount = Math.max(1, Math.floor(Number(qty) || 1));
+
+  const claimed = await claimStockDecrement(cleanOid);
+  if (!claimed) return { decremented: false };
+
+  const current = await getSyncedCatalog();
+  if (!current.items.length) return { decremented: false };
+
+  let matched = false;
+  let newStock: number | null = null;
+  const nextItems = current.items.map((item) => {
+    if (item.id === cleanPid || (item.externalId && item.externalId === cleanPid)) {
+      if (typeof item.stockQuantity === 'number' && Number.isFinite(item.stockQuantity)) {
+        matched = true;
+        const updatedQty = Math.max(0, Math.floor(item.stockQuantity) - amount);
+        newStock = updatedQty;
+        const isOos = updatedQty === 0;
+        return {
+          ...item,
+          stockQuantity: updatedQty,
+          outOfStock: isOos ? true : item.outOfStock,
+          availabilityStatus: isOos ? 'OUT_OF_STOCK' : item.availabilityStatus || 'IN_STOCK',
+          updatedAtMs: Date.now(),
+        };
+      }
+    }
+    return item;
+  });
+
+  if (!matched) return { decremented: false };
+  await saveSyncedCatalog(nextItems, 'stock_decrement');
+  return { decremented: true, newStock };
 }

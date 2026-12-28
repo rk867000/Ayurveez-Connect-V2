@@ -133,6 +133,8 @@ export function buildPatientFollowUpWhatsAppUrl(input: {
 
 export const AYURVEEZ_PAY_CONFIG = {
   baseUrl: 'https://ayurveez-pg.vercel.app',
+  syncUrl: 'https://ayurveez-pg.vercel.app/api/youpi/sync',
+  webhookUrl: 'https://ayurveez-connect.vercel.app/api/youpi/webhook',
   businessName: 'Ayurveez Connect',
   businessSlug: 'ayurveez-connect',
   websiteUrl: 'https://ayurveez-connect.vercel.app',
@@ -142,12 +144,135 @@ export const AYURVEEZ_PAY_CONFIG = {
   workshopPriceInr: 999,
 } as const;
 
+export type FulfillmentStatus =
+  | 'PLACED'
+  | 'PACKED'
+  | 'SHIPPED'
+  | 'OUT_FOR_DELIVERY'
+  | 'DELIVERED'
+  | 'CANCELLED';
+
+export const FULFILLMENT_STATUS_OPTIONS: FulfillmentStatus[] = [
+  'PLACED',
+  'PACKED',
+  'SHIPPED',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+  'CANCELLED',
+];
+
+export interface DeliveryAddress {
+  name?: string;
+  phone?: string;
+  addressLine?: string;
+  landmark?: string;
+  pincode?: string;
+  city?: string;
+  state?: string;
+}
+
+export interface CatalogCharge {
+  label: string;
+  amount?: number;
+  amountPaise?: number;
+  type?: string;
+}
+
+export type SyncedCatalogCategory =
+  | 'physical'
+  | 'course'
+  | 'subscription'
+  | 'consultation'
+  | 'service'
+  | string;
+
+export interface SyncedCatalogItem {
+  id: string;
+  externalId?: string;
+  name: string;
+  description?: string;
+  category: SyncedCatalogCategory;
+  imageUrl?: string;
+  amount: number;
+  amountPaise: number;
+  baseAmountPaise?: number;
+  totalChargesPaise?: number;
+  charges?: CatalogCharge[];
+  stockQuantity?: number | null;
+  durationMonths?: number | null;
+  allowCod?: boolean;
+  allowEmi?: boolean;
+  emiInstallments?: number | null;
+  active: boolean;
+  outOfStock?: boolean;
+  availabilityStatus?: string;
+  updatedAtMs?: number;
+}
+
+export function validateHttpUrl(rawUrl?: string | null): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function isCatalogItemOutOfStock(item: {
+  active?: boolean;
+  outOfStock?: boolean;
+  availabilityStatus?: string;
+  stockQuantity?: number | null;
+}): boolean {
+  if (item.active === false) return true;
+  if (item.outOfStock === true) return true;
+  if (String(item.availabilityStatus || '').toUpperCase() === 'OUT_OF_STOCK') return true;
+  if (typeof item.stockQuantity === 'number' && Number.isFinite(item.stockQuantity) && item.stockQuantity <= 0) {
+    return true;
+  }
+  return false;
+}
+
+export function computeFlooredEmiSchedule(
+  mrpRupees: number,
+  installments: number
+): { perInstallmentRupees: number; totalRupees: number; installments: number } | null {
+  const count = Math.max(1, Math.floor(Number(installments) || 0));
+  const mrp = Math.floor(Number(mrpRupees) || 0);
+  if (count <= 1 || mrp <= 0) return null;
+  const perInstallmentRupees = Math.floor(mrp / count);
+  if (perInstallmentRupees <= 0) return null;
+  return {
+    perInstallmentRupees,
+    totalRupees: perInstallmentRupees * count,
+    installments: count,
+  };
+}
+
 export function buildAyurveezPayCheckoutUrl(params: {
   title?: string;
   amount?: number;
   product?: string;
   returnUrl?: string;
   gatewayBaseUrl?: string;
+  name?: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  landmark?: string;
+  pincode?: string;
+  city?: string;
+  state?: string;
+  skipDelivery?: boolean;
+  emi?: boolean;
+  emiInstallments?: number;
+  durationMonths?: number;
+  emiNumber?: number;
 }): string {
   const qs = new URLSearchParams();
   qs.set('business', AYURVEEZ_PAY_CONFIG.businessSlug);
@@ -159,6 +284,37 @@ export function buildAyurveezPayCheckoutUrl(params: {
       qs.set('amount', params.amount.toFixed(2).replace(/\.00$/, ''));
     }
   }
+  if (params.emi) {
+    qs.set('emi', '1');
+    if (params.emiInstallments && params.emiInstallments > 0) {
+      qs.set('emiInstallments', String(Math.floor(params.emiInstallments)));
+    }
+    if (params.durationMonths && params.durationMonths > 0) {
+      qs.set('durationMonths', String(Math.floor(params.durationMonths)));
+    }
+    if (params.emiNumber && params.emiNumber > 0) {
+      qs.set('emiNumber', String(Math.floor(params.emiNumber)));
+    }
+  }
+  if (params.name) qs.set('name', params.name);
+  if (params.phone) qs.set('phone', params.phone);
+  if (params.email) qs.set('email', params.email);
+  if (params.address) qs.set('address', params.address);
+  if (params.landmark) qs.set('landmark', params.landmark);
+  if (params.pincode) qs.set('pincode', params.pincode);
+  if (params.city) qs.set('city', params.city);
+  if (params.state) qs.set('state', params.state);
+  if (
+    params.skipDelivery &&
+    params.name &&
+    params.phone &&
+    params.address &&
+    params.pincode &&
+    params.city &&
+    params.state
+  ) {
+    qs.set('skipDelivery', '1');
+  }
   const safeReturnUrl =
     params.returnUrl ||
     (typeof window !== 'undefined' && window.location?.href
@@ -168,6 +324,55 @@ export function buildAyurveezPayCheckoutUrl(params: {
   const rawBase = (params.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl).trim().replace(/\/+$/, '');
   const safeBase = /^https?:\/\//i.test(rawBase) ? rawBase : AYURVEEZ_PAY_CONFIG.baseUrl;
   return `${safeBase}/checkout?${qs.toString()}`;
+}
+
+export function buildPayNextEmiUrl(params: {
+  productId: string;
+  emiTotalInstallments?: number;
+  emiDurationMonths?: number;
+  nextEmiNumber?: number;
+  returnUrl?: string;
+  gatewayBaseUrl?: string;
+}): string {
+  return buildAyurveezPayCheckoutUrl({
+    product: params.productId,
+    emi: true,
+    emiInstallments: params.emiTotalInstallments || 3,
+    durationMonths: params.emiDurationMonths || 12,
+    emiNumber: params.nextEmiNumber || 2,
+    returnUrl: params.returnUrl,
+    gatewayBaseUrl: params.gatewayBaseUrl,
+  });
+}
+
+export function buildOrderTrackingWhatsAppUrl(input: {
+  phone?: string;
+  customerName?: string;
+  orderNumber?: string;
+  productName?: string;
+  fulfillmentStatus?: string;
+  courierName?: string;
+  trackingNumber?: string;
+  trackingUrl?: string;
+  expectedDelivery?: string;
+}): string | null {
+  const digits = (input.phone || '').replace(/\D/g, '').slice(-10);
+  if (digits.length !== 10) return null;
+  const safeTrack = validateHttpUrl(input.trackingUrl);
+  const lines = [
+    `Namaste ${input.customerName || 'Customer'} ji,`,
+    '',
+    `Here is the latest update on your Ayurveez Connect order${input.orderNumber ? ` *#${input.orderNumber}*` : ''}:`,
+    input.productName ? `Item: ${input.productName}` : '',
+    input.fulfillmentStatus ? `Status: *${input.fulfillmentStatus.replace(/_/g, ' ')}*` : '',
+    input.courierName ? `Courier: ${input.courierName}` : '',
+    input.trackingNumber ? `AWB / Tracking No.: ${input.trackingNumber}` : '',
+    input.expectedDelivery ? `Expected Delivery: ${input.expectedDelivery}` : '',
+    safeTrack ? `Track shipment: ${safeTrack}` : '',
+    '',
+    'Thank you for choosing Ayurveez Connect!',
+  ].filter(Boolean);
+  return `https://wa.me/91${digits}?text=${encodeURIComponent(lines.join('\n'))}`;
 }
 
 export const MIN_BOOKING_LEAD_HOURS = 6;
