@@ -22,12 +22,9 @@ import {
   Package,
   CreditCard,
   UserPlus,
-  ShoppingBag,
-  ExternalLink,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { getCopy } from '../lib/i18n';
-import { AYURVEEZ_PAY_CONFIG } from '../lib/types';
 
 export type AppRoute =
   | { view: 'home'; section?: string }
@@ -46,7 +43,7 @@ export type AppRoute =
   | { view: 'doctor_inventory' }
   | { view: 'doctor_team' }
   | { view: 'consultation'; appointmentId: string }
-  | { view: 'admin_dashboard'; tab?: 'overview' | 'orders' | 'payments' | 'businesses' | 'catalog' }
+  | { view: 'admin_dashboard'; tab?: 'overview' | 'payments' | 'businesses' | 'catalog' }
   | { view: 'admin_pending' }
   | { view: 'admin_all' }
   | { view: 'admin_patients' }
@@ -235,20 +232,9 @@ export const ShellHeader: React.FC<ShellHeaderProps> = ({
               {role === 'admin' && (
                 <>
                   <DrawerItem icon={<LayoutDashboard className="w-4 h-4" />} label="Dashboard" onClick={() => go({ view: 'admin_dashboard', tab: 'overview' })} />
-                  <DrawerItem icon={<ShoppingBag className="w-4 h-4" />} label="Order Details" onClick={() => go({ view: 'admin_dashboard', tab: 'orders' })} />
-                  <DrawerItem icon={<Package className="w-4 h-4" />} label="Catalog" onClick={() => go({ view: 'admin_dashboard', tab: 'catalog' })} />
                   <DrawerItem icon={<CreditCard className="w-4 h-4" />} label="Payment Gateway" onClick={() => go({ view: 'admin_dashboard', tab: 'payments' })} />
-                  <a
-                    href={AYURVEEZ_PAY_CONFIG.consoleUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setMenuOpen(false)}
-                    className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium text-left text-[#0D3B2E] hover:bg-[#E3EFEA] transition-colors"
-                  >
-                    <ExternalLink className="w-4 h-4 text-[#9E7420]" />
-                    <span>Open AYURVEEZ PAY</span>
-                  </a>
                   <DrawerItem icon={<Store className="w-4 h-4" />} label="Businesses" onClick={() => go({ view: 'admin_dashboard', tab: 'businesses' })} />
+                  <DrawerItem icon={<Package className="w-4 h-4" />} label="Catalog & Services" onClick={() => go({ view: 'admin_dashboard', tab: 'catalog' })} />
                   <DrawerItem icon={<UserCheck className="w-4 h-4" />} label="Pending doctors" onClick={() => go({ view: 'admin_pending' })} />
                   <DrawerItem icon={<ShieldCheck className="w-4 h-4" />} label="All doctors" onClick={() => go({ view: 'admin_all' })} />
                   <DrawerItem icon={<Users className="w-4 h-4" />} label="Patients" onClick={() => go({ view: 'admin_patients' })} />

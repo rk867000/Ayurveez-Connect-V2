@@ -31,7 +31,6 @@ import {
   type CatalogProductCategory,
   type ClinicInfo,
   type ConsultationMode,
-  type DeliveryAddress,
   type DoctorPrivate,
   type DoctorPublic,
   type InventoryItem,
@@ -44,7 +43,6 @@ import {
   type PaymentQuote,
   type PayoutMethod,
   type PayoutStatus,
-  type SyncedCatalogItem,
   type PlatformSettings,
   type Prescription,
   type ScheduleByMode,
@@ -1250,45 +1248,8 @@ export interface GatewayEventItem {
   event?: string;
   deliveryId?: string;
   status: string;
-  isPaid?: boolean;
-  paymentId?: string;
-  orderId?: string;
-  orderNumber?: string;
-  businessId?: string;
-  businessName?: string;
-  productId?: string;
-  productName?: string;
-  productCategory?: string;
-  amount?: number;
-  amountPaise?: number;
-  originalAmountPaise?: number;
-  baseAmountPaise?: number;
-  totalChargesPaise?: number;
-  chargesSummary?: string;
-  currency?: string;
-  method?: string;
-  paymentMethod?: string;
   utr?: string;
-  customerName?: string;
-  customerEmail?: string;
-  customerWhatsapp?: string;
-  rejectionReason?: string;
-  isEmi?: boolean;
-  emiInstallmentNumber?: number;
-  emiTotalInstallments?: number;
-  emiDurationMonths?: number;
-  emiAccessMonths?: number;
-  emiTotalAmountPaise?: number;
-  emiAccessUntil?: number | string;
-  expectedDelivery?: string;
-  fulfillmentStatus?: string;
-  courierName?: string;
-  trackingNumber?: string;
-  trackingUrl?: string;
-  shippingSummary?: string;
-  deliveryAddress?: DeliveryAddress;
-  completedAt?: string | number;
-  timestamp?: string | number;
+  amountPaise?: number;
   amountMismatch?: boolean;
   updatedAtMs: number;
 }
@@ -1296,32 +1257,24 @@ export interface GatewayEventItem {
 export interface GatewayEventsResponse {
   events: GatewayEventItem[];
   redisConfigured: boolean;
-  secretConfigured?: boolean;
   webhookConfigured: boolean;
   gatewayConfigured: boolean;
-  gatewayUrl?: string;
   gatewayHost: string;
   syncConfigured: boolean;
-  syncUrl?: string;
   syncHost: string;
   publicWebhookUrl?: string;
-  webhookUrl?: string;
 }
 
 export async function listGatewayEventsForAdmin(): Promise<GatewayEventsResponse> {
   const empty: GatewayEventsResponse = {
     events: [],
     redisConfigured: false,
-    secretConfigured: false,
     webhookConfigured: false,
     gatewayConfigured: false,
-    gatewayUrl: 'https://ayurveez-pg.vercel.app',
-    gatewayHost: 'ayurveez-pg.vercel.app',
+    gatewayHost: '',
     syncConfigured: false,
-    syncUrl: 'https://ayurveez-pg.vercel.app/api/youpi/sync',
     syncHost: '',
     publicWebhookUrl: 'https://ayurveez-connect.vercel.app/api/youpi/webhook',
-    webhookUrl: 'https://ayurveez-connect.vercel.app/api/youpi/webhook',
   };
   const currentUser = auth.currentUser;
   if (!currentUser) return empty;
@@ -1335,170 +1288,18 @@ export async function listGatewayEventsForAdmin(): Promise<GatewayEventsResponse
     return {
       events: Array.isArray(data.events) ? data.events : [],
       redisConfigured: Boolean(data.redisConfigured),
-      secretConfigured: Boolean(data.secretConfigured ?? data.webhookConfigured),
       webhookConfigured: Boolean(data.webhookConfigured),
       gatewayConfigured: Boolean(data.gatewayConfigured),
-      gatewayUrl: typeof data.gatewayUrl === 'string' && data.gatewayUrl ? data.gatewayUrl : empty.gatewayUrl,
-      gatewayHost: typeof data.gatewayHost === 'string' ? data.gatewayHost : empty.gatewayHost,
+      gatewayHost: typeof data.gatewayHost === 'string' ? data.gatewayHost : '',
       syncConfigured: Boolean(data.syncConfigured),
-      syncUrl: typeof data.syncUrl === 'string' && data.syncUrl ? data.syncUrl : empty.syncUrl,
       syncHost: typeof data.syncHost === 'string' ? data.syncHost : '',
       publicWebhookUrl:
         typeof data.publicWebhookUrl === 'string' && data.publicWebhookUrl
           ? data.publicWebhookUrl
           : empty.publicWebhookUrl,
-      webhookUrl: typeof data.webhookUrl === 'string' && data.webhookUrl ? data.webhookUrl : empty.webhookUrl,
     };
   } catch {
     return empty;
-  }
-}
-
-export async function getSyncedCatalogForAdmin(): Promise<{
-  items: SyncedCatalogItem[];
-  updatedAtMs: number;
-  source?: string;
-  secretConfigured: boolean;
-  gatewayUrl: string;
-}> {
-  const empty = {
-    items: [] as SyncedCatalogItem[],
-    updatedAtMs: 0,
-    secretConfigured: false,
-    gatewayUrl: 'https://ayurveez-pg.vercel.app',
-  };
-  const currentUser = auth.currentUser;
-  if (!currentUser) return empty;
-  try {
-    const idToken = await currentUser.getIdToken();
-    const res = await fetch('/api/youpi/synced-catalog', {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (!res.ok) return empty;
-    const data = (await res.json()) as {
-      items?: SyncedCatalogItem[];
-      updatedAtMs?: number;
-      source?: string;
-      secretConfigured?: boolean;
-      gatewayUrl?: string;
-    };
-    return {
-      items: Array.isArray(data.items) ? data.items : [],
-      updatedAtMs: Number(data.updatedAtMs) || 0,
-      source: data.source,
-      secretConfigured: Boolean(data.secretConfigured),
-      gatewayUrl: data.gatewayUrl || empty.gatewayUrl,
-    };
-  } catch {
-    return empty;
-  }
-}
-
-export async function syncGatewayNow(): Promise<{
-  ok: boolean;
-  count?: number;
-  items?: SyncedCatalogItem[];
-  updatedAtMs?: number;
-  secretConfigured?: boolean;
-  pingOk?: boolean;
-  error?: string;
-}> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) return { ok: false, error: 'Not signed in.' };
-  try {
-    const idToken = await currentUser.getIdToken();
-    const res = await fetch('/api/youpi/sync-now', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      count?: number;
-      items?: SyncedCatalogItem[];
-      updatedAtMs?: number;
-      secretConfigured?: boolean;
-      pingOk?: boolean;
-      error?: string;
-    };
-    return {
-      ok: Boolean(res.ok && data.ok),
-      count: data.count,
-      items: Array.isArray(data.items) ? data.items : undefined,
-      updatedAtMs: data.updatedAtMs,
-      secretConfigured: data.secretConfigured,
-      pingOk: data.pingOk,
-      error: data.error,
-    };
-  } catch {
-    return { ok: false, error: 'Network error while syncing with AYURVEEZ PAY.' };
-  }
-}
-
-export async function checkGatewayOrderStatus(
-  accessToken: string
-): Promise<{ ok: boolean; status?: Record<string, unknown>; error?: string }> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) return { ok: false, error: 'Not signed in.' };
-  try {
-    const idToken = await currentUser.getIdToken();
-    const res = await fetch('/api/youpi/order-status', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ accessToken }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      status?: Record<string, unknown>;
-      error?: string;
-    };
-    return {
-      ok: Boolean(res.ok && data.ok),
-      status: data.status,
-      error: data.error,
-    };
-  } catch {
-    return { ok: false, error: 'Network error checking order status.' };
-  }
-}
-
-export async function updateOrderFulfillmentForAdmin(input: {
-  bookingId: string;
-  fulfillmentStatus: string;
-  courierName?: string;
-  trackingNumber?: string;
-  trackingUrl?: string;
-  expectedDelivery?: string;
-}): Promise<{ ok: boolean; event?: GatewayEventItem; error?: string }> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) return { ok: false, error: 'Not signed in.' };
-  try {
-    const idToken = await currentUser.getIdToken();
-    const res = await fetch('/api/youpi/orders/fulfillment', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify(input),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      event?: GatewayEventItem;
-      error?: string;
-    };
-    return {
-      ok: Boolean(res.ok && data.ok),
-      event: data.event,
-      error: data.error,
-    };
-  } catch {
-    return { ok: false, error: 'Network error updating fulfillment.' };
   }
 }
 

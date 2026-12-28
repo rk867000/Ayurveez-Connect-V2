@@ -187,70 +187,11 @@ function timingSafeHexEqual(providedRaw: string, expectedHex: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-export interface AyurveezPayEnvConfig {
-  webhookSecret: string;
-  secretConfigured: boolean;
-  gatewayUrl: string;
-  syncUrl: string;
-  webhookUrl: string;
-}
-
-export function getAyurveezPayEnvConfig(): AyurveezPayEnvConfig {
-  const webhookSecret = (process.env.YOUPI_WEBHOOK_SECRET || '').trim();
-  const rawGateway = (process.env.YOUPI_GATEWAY_URL || 'https://ayurveez-pg.vercel.app')
-    .trim()
-    .replace(/\/+$/, '');
-  const rawSync = (
-    process.env.YOUPI_SYNC_URL || 'https://ayurveez-pg.vercel.app/api/youpi/sync'
-  ).trim();
-  const rawWebhook = (
-    process.env.YOUPI_WEBHOOK_URL || 'https://ayurveez-connect.vercel.app/api/youpi/webhook'
-  ).trim();
-  return {
-    webhookSecret,
-    secretConfigured: Boolean(webhookSecret),
-    gatewayUrl: /^https?:\/\//i.test(rawGateway) ? rawGateway : 'https://ayurveez-pg.vercel.app',
-    syncUrl: /^https?:\/\//i.test(rawSync)
-      ? rawSync
-      : 'https://ayurveez-pg.vercel.app/api/youpi/sync',
-    webhookUrl: /^https?:\/\//i.test(rawWebhook)
-      ? rawWebhook
-      : 'https://ayurveez-connect.vercel.app/api/youpi/webhook',
-  };
-}
-
-export function validateHttpUrlServer(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString();
-    }
-    return '';
-  } catch {
-    return '';
-  }
-}
-
-export function signGatewaySyncPayload(
-  payloadJson: string,
-  secret: string,
-  timestampMs: string
-): { signature: string; timestamp: string } {
-  const hex = crypto.createHmac('sha256', secret).update(payloadJson, 'utf8').digest('hex');
-  return {
-    signature: `sha256=${hex}`,
-    timestamp: timestampMs,
-  };
-}
-
 /**
- * Verifies official AYURVEEZ PAY / YouPI-PG webhook HMAC-SHA256 signatures against exact raw request bytes:
+ * Verifies official YouPI-PG webhook HMAC-SHA256 signatures against exact raw request bytes:
  * - V2: `X-Gateway-Signature-V2` (`sha256=<hex>`) over `"<X-Gateway-Timestamp>.<rawBody>"`
  *       with replay window validation (+/- 5 minutes).
- * - V1: `X-Gateway-Signature` or `X-Ayurveez-Signature` (`sha256=<hex>`) over `<rawBody>`.
+ * - V1: `X-Gateway-Signature` (`sha256=<hex>`) over `<rawBody>`.
  */
 export function verifyYoupiWebhookSignature(input: {
   rawBody: Buffer;
@@ -258,16 +199,8 @@ export function verifyYoupiWebhookSignature(input: {
   timestampHeader: string;
   signatureV2Header: string;
   signatureV1Header: string;
-  signatureAyurveezHeader?: string;
-}): { valid: boolean; scheme: 'v2' | 'v1' | 'ayurveez' | 'none'; error?: string } {
-  const {
-    rawBody,
-    webhookSecret,
-    timestampHeader,
-    signatureV2Header,
-    signatureV1Header,
-    signatureAyurveezHeader,
-  } = input;
+}): { valid: boolean; scheme: 'v2' | 'v1' | 'none'; error?: string } {
+  const { rawBody, webhookSecret, timestampHeader, signatureV2Header, signatureV1Header } = input;
   if (!webhookSecret) {
     return { valid: false, scheme: 'none', error: 'YOUPI_WEBHOOK_SECRET is not configured.' };
   }
@@ -307,30 +240,22 @@ export function verifyYoupiWebhookSignature(input: {
     return { valid: false, scheme: 'v2', error: 'Invalid X-Gateway-Signature-V2 signature.' };
   }
 
-  // Official raw-body HMAC-SHA256 signatures (X-Gateway-Signature or X-Ayurveez-Signature)
-  const rawSig = signatureV1Header || signatureAyurveezHeader || '';
-  if (rawSig) {
-    const scheme = signatureV1Header ? 'v1' : 'ayurveez';
+  // Official V1 raw-body HMAC-SHA256 signature
+  if (signatureV1Header) {
     const expectedHex = crypto
       .createHmac('sha256', webhookSecret)
       .update(rawBody)
       .digest('hex');
 
-    if (timingSafeHexEqual(rawSig, expectedHex)) {
-      return { valid: true, scheme };
+    if (timingSafeHexEqual(signatureV1Header, expectedHex)) {
+      return { valid: true, scheme: 'v1' };
     }
-    return {
-      valid: false,
-      scheme,
-      error: signatureV1Header
-        ? 'Invalid X-Gateway-Signature signature.'
-        : 'Invalid X-Ayurveez-Signature signature.',
-    };
+    return { valid: false, scheme: 'v1', error: 'Invalid X-Gateway-Signature signature.' };
   }
 
   return {
     valid: false,
     scheme: 'none',
-    error: 'Missing X-Gateway-Signature, X-Ayurveez-Signature, or X-Gateway-Signature-V2 header.',
+    error: 'Missing X-Gateway-Signature-V2 or X-Gateway-Signature header.',
   };
 }

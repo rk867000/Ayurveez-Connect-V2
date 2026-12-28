@@ -10,15 +10,10 @@ import {
   handleSendPrescriptionEmail,
   handleSendWelcomeEmail,
   handleVerifyPaymentQuote,
-  handleYoupiCatalogExport,
   handleYoupiCreatePayment,
   handleYoupiGetPayment,
-  handleYoupiGetSyncedCatalog,
   handleYoupiListEvents,
-  handleYoupiOrderStatus,
   handleYoupiStatus,
-  handleYoupiSyncNow,
-  handleYoupiUpdateFulfillment,
   handleYoupiWebhook,
 } from './server/lib/handlers.ts';
 import {
@@ -64,11 +59,6 @@ async function startServer() {
 
   app.get('/api/youpi/status', mount(handleYoupiStatus));
   app.get('/api/youpi/events', mount(handleYoupiListEvents));
-  app.get('/api/youpi/catalog', mount(handleYoupiCatalogExport));
-  app.get('/api/youpi/synced-catalog', mount(handleYoupiGetSyncedCatalog));
-  app.post('/api/youpi/sync-now', mount(handleYoupiSyncNow));
-  app.post('/api/youpi/order-status', mount(handleYoupiOrderStatus));
-  app.post('/api/youpi/orders/fulfillment', mount(handleYoupiUpdateFulfillment));
   app.post('/api/youpi/create-payment', mount(handleYoupiCreatePayment));
   app.post('/api/youpi/webhook', mount(handleYoupiWebhook));
   app.get('/api/youpi/payment/:bookingId', mount(handleYoupiGetPayment));

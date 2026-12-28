@@ -22,9 +22,7 @@ import {
   Save,
   Search,
   ShieldCheck,
-  ShoppingBag,
   Stethoscope,
-  Store,
   Trash2,
   Users,
   Video,
@@ -51,8 +49,6 @@ import {
   listAllUsersForAdmin,
   listGatewayEventsForAdmin,
   pushGatewaySyncEvent,
-  syncGatewayNow,
-  type GatewayEventItem,
   type GatewayEventsResponse,
 } from '../lib/firestoreService';
 import {
@@ -73,11 +69,9 @@ import {
   type Prescription,
   type UserProfile,
 } from '../lib/types';
-import { AdminCatalogSyncPanel } from './AdminCatalogSyncPanel';
-import { AdminOrdersPanel } from './AdminOrdersPanel';
 import { PrescriptionPrintModal } from './PrescriptionPrintModal';
 
-export type GatewayTab = 'overview' | 'orders' | 'payments' | 'businesses' | 'catalog';
+export type GatewayTab = 'overview' | 'payments' | 'businesses' | 'catalog';
 type PaymentStatusTab = 'all' | 'pending' | 'verified' | 'rejected';
 type MetricSectionId = 'payments' | 'doctors' | 'patients' | 'catalog';
 
@@ -326,26 +320,18 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
   const handleTestTwoWaySync = async () => {
     setSyncBusy('ping');
     setSyncFeedback(null);
-    const result = await syncGatewayNow();
-    if (result.ok) {
-      setSyncFeedback({
-        ok: true,
-        message: `Connected & synced! Ping succeeded and ${result.count ?? 0} product(s) pulled from AYURVEEZ PAY.`,
-      });
-    } else {
-      setSyncFeedback({
-        ok: false,
-        message: result.error || 'Could not reach AYURVEEZ PAY sync endpoint.',
-      });
-    }
+    const result = await pushGatewaySyncEvent('sync.ping', {
+      businessSlug: AYURVEEZ_PAY_CONFIG.businessSlug,
+      source: 'ayurveez-connect',
+      sentAt: new Date().toISOString(),
+    });
+    setSyncFeedback({
+      ok: result.synced,
+      message: result.synced
+        ? `Connected! Gateway acknowledged ping (Delivery ID: ${result.deliveryId || 'ok'}).`
+        : result.message,
+    });
     setSyncBusy(null);
-  };
-
-  const handleOrderUpdated = (updated: GatewayEventItem) => {
-    setGatewayFeed((prev) => ({
-      ...prev,
-      events: prev.events.map((ev) => (ev.bookingId === updated.bookingId ? updated : ev)),
-    }));
   };
 
   const handlePushFullSnapshot = async () => {
@@ -987,54 +973,8 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-3.5 sm:px-6 py-5 sm:py-8">
-      <div className="flex flex-col lg:flex-row gap-6 items-start">
-        {/* Desktop Admin Sidebar */}
-        <aside className="hidden lg:flex flex-col w-56 shrink-0 rounded-2xl bg-[#FDFBF6] border border-[#E4D9BE] p-3 space-y-1 sticky top-20">
-          <div className="px-3 py-2 text-[10px] font-bold uppercase tracking-[0.18em] text-[#9E7420]">
-            Admin Menu
-          </div>
-          {(
-            [
-              { id: 'overview', label: 'Dashboard', icon: <ShieldCheck className="w-4 h-4" /> },
-              { id: 'orders', label: 'Order Details', icon: <ShoppingBag className="w-4 h-4" /> },
-              { id: 'catalog', label: 'Catalog', icon: <Package className="w-4 h-4" /> },
-              { id: 'payments', label: 'Payment Gateway', icon: <CreditCard className="w-4 h-4" /> },
-              { id: 'businesses', label: 'Businesses', icon: <Store className="w-4 h-4" /> },
-            ] as const
-          ).map((nav) => {
-            const active = activeTab === nav.id;
-            return (
-              <button
-                key={nav.id}
-                type="button"
-                onClick={() => onChangeTab(nav.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-left cursor-pointer transition-colors ${
-                  active
-                    ? 'bg-[#0D3B2E] text-[#FAF6EE]'
-                    : 'text-[#102A22] hover:bg-[#E3EFEA]'
-                }`}
-              >
-                <span className={active ? 'text-[#D8B45F]' : 'text-[#0D3B2E]'}>{nav.icon}</span>
-                <span>{nav.label}</span>
-              </button>
-            );
-          })}
-          <div className="pt-2 mt-2 border-t border-[#E4D9BE]">
-            <a
-              href={`${(settingsForm.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl).replace(/\/+$/, '')}/?business=${AYURVEEZ_PAY_CONFIG.businessSlug}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-[#0D3B2E] hover:bg-[#E3EFEA] transition-colors"
-            >
-              <ExternalLink className="w-4 h-4 text-[#9E7420]" />
-              <span>Open AYURVEEZ PAY</span>
-            </a>
-          </div>
-        </aside>
-
-        <div className="flex-1 min-w-0 w-full space-y-5">
-      {/* Compact Page Heading */}
+    <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-5 sm:py-8 space-y-5">
+      {/* Compact Page Heading (no sub-navigation bar!) */}
       <div className="flex items-start justify-between gap-3 border-b border-[#E4D9BE] pb-4">
         <div className="min-w-0 space-y-0.5">
           <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#9E7420] truncate">
@@ -1043,13 +983,11 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
           <h1 className="font-display text-2xl sm:text-4xl font-semibold text-[#0D3B2E] leading-tight">
             {activeTab === 'overview'
               ? 'Dashboard'
-              : activeTab === 'orders'
-                ? 'Order Details'
-                : activeTab === 'payments'
-                  ? 'Payment Gateway'
-                  : activeTab === 'businesses'
-                    ? 'Businesses'
-                    : 'Catalog & Services'}
+              : activeTab === 'payments'
+                ? 'Payment Gateway'
+                : activeTab === 'businesses'
+                  ? 'Businesses'
+                  : 'Catalog & Services'}
           </h1>
         </div>
 
@@ -1074,16 +1012,6 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
         <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-800">
           {error}
         </div>
-      )}
-
-      {/* VIEW: ORDER DETAILS (Physical, COD, EMI & Webhook Fulfillment) */}
-      {activeTab === 'orders' && (
-        <AdminOrdersPanel
-          gatewayEvents={gatewayFeed.events}
-          appointments={appointments}
-          gatewayBaseUrl={settingsForm.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl}
-          onOrderUpdated={handleOrderUpdated}
-        />
       )}
 
       {/* ================================================================= */}
@@ -1992,7 +1920,7 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#134E3C] hover:bg-[#1B6650] text-[#FAF6EE] border border-[#D8B45F]/40 text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-[#D8B45F] ${syncBusy === 'ping' ? 'animate-spin' : ''}`} />
-                  <span>{syncBusy === 'ping' ? 'Syncing...' : 'Sync Now'}</span>
+                  <span>{syncBusy === 'ping' ? 'Testing...' : 'Test Link'}</span>
                 </button>
                 <button
                   type="button"
@@ -2001,7 +1929,7 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#134E3C] hover:bg-[#1B6650] text-[#FAF6EE] border border-[#FAF6EE]/20 text-xs font-semibold cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   <Save className="w-3.5 h-3.5 text-[#8FE3B8]" />
-                  <span>{syncBusy === 'snapshot' ? 'Pushing...' : 'Push Snapshot'}</span>
+                  <span>{syncBusy === 'snapshot' ? 'Syncing...' : 'Sync All Now'}</span>
                 </button>
                 <button
                   type="button"
@@ -2040,16 +1968,14 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
                     <p className="font-bold text-[#D8B45F] uppercase tracking-wider text-[10px]">
-                      1. On Ayurveez Connect (server env vars only)
+                      1. On Ayurveez Connect (this Vercel project)
                     </p>
                     <p className="font-mono text-[11px] text-[#FAF6EE] leading-relaxed">
-                      YOUPI_WEBHOOK_SECRET=&lt;shared-secret&gt;
+                      YOUPI_WEBHOOK_SECRET=&lt;shared-secret-A&gt;
                       <br />
-                      YOUPI_GATEWAY_URL=https://ayurveez-pg.vercel.app
+                      AYURVEEZ_PG_SYNC_WEBHOOK_URL=https://ayurveez-pg.vercel.app/api/sync
                       <br />
-                      YOUPI_SYNC_URL=https://ayurveez-pg.vercel.app/api/youpi/sync
-                      <br />
-                      YOUPI_WEBHOOK_URL=https://ayurveez-connect.vercel.app/api/youpi/webhook
+                      AYURVEEZ_PG_SYNC_SECRET=&lt;shared-secret-B&gt;
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
@@ -2061,13 +1987,10 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                       <span className="font-mono text-[#FAF6EE] break-all">
                         {gatewayFeed.publicWebhookUrl || 'https://ayurveez-connect.vercel.app/api/youpi/webhook'}
                       </span>{' '}
-                      and merchant catalog export URL to{' '}
-                      <span className="font-mono text-[#FAF6EE] break-all">
-                        https://ayurveez-connect.vercel.app/api/youpi/catalog
-                      </span>
-                      . Sign webhooks with <span className="font-mono text-[#FAF6EE]">X-Gateway-Signature</span> or{' '}
-                      <span className="font-mono text-[#FAF6EE]">X-Ayurveez-Signature</span> using the same{' '}
-                      <span className="font-mono text-[#FAF6EE]">YOUPI_WEBHOOK_SECRET</span>.
+                      signed with <span className="font-mono text-[#FAF6EE]">X-Gateway-Signature-V2</span>{' '}
+                      using <span className="font-mono text-[#FAF6EE]">shared-secret-A</span>, and verify
+                      incoming sync calls on its sync endpoint using{' '}
+                      <span className="font-mono text-[#FAF6EE]">shared-secret-B</span>.
                     </p>
                   </div>
                 </div>
@@ -2078,9 +2001,8 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
                       'envTemplate',
                       [
                         'YOUPI_WEBHOOK_SECRET=',
-                        'YOUPI_GATEWAY_URL=https://ayurveez-pg.vercel.app',
-                        'YOUPI_SYNC_URL=https://ayurveez-pg.vercel.app/api/youpi/sync',
-                        'YOUPI_WEBHOOK_URL=https://ayurveez-connect.vercel.app/api/youpi/webhook',
+                        'AYURVEEZ_PG_SYNC_WEBHOOK_URL=https://ayurveez-pg.vercel.app/api/sync',
+                        'AYURVEEZ_PG_SYNC_SECRET=',
                       ].join('\n')
                     )
                   }
@@ -2575,12 +2497,7 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
       {/* ================================================================= */}
       {activeTab === 'catalog' && (
         <div className="space-y-6">
-          {/* Live Catalog Synced from AYURVEEZ PAY */}
-          <AdminCatalogSyncPanel
-            gatewayBaseUrl={settingsForm.gatewayBaseUrl || AYURVEEZ_PAY_CONFIG.baseUrl}
-          />
-
-          {/* Catalog Products List (Ayurveez Connect Firestore) */}
+          {/* Catalog Products List */}
           <section className="space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
@@ -3124,8 +3041,6 @@ export const AdminGatewayConsole: React.FC<AdminGatewayConsoleProps> = ({
       {printRx && (
         <PrescriptionPrintModal prescription={printRx} onClose={() => setPrintRx(null)} />
       )}
-        </div>
-      </div>
     </div>
   );
 };
